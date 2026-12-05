@@ -1,0 +1,649 @@
+--- a/widget/gtk/DMABufSurface.h
++++ b/widget/gtk/DMABufSurface.h
+@@ -313,6 +313,9 @@
+       const VADRMPRIMESurfaceDescriptor& aVaDesc, int aWidth, int aHeight);
+   static void ReleaseVADRMPRIMESurfaceDescriptor(
+       VADRMPRIMESurfaceDescriptor& aDesc);
++  // Describe this NV12 surface for importing it into VA-API (DRM PRIME 2).
++  // The file descriptors stay owned by the surface.
++  bool GetVADRMPRIMESurfaceDescriptor(VADRMPRIMESurfaceDescriptor& aDesc);
+   static already_AddRefed<DMABufSurfaceYUV> CreateYUVSurface(
+       mozilla::gl::GLContext* aGLContext, BufferSurface* aSourceSurface);
+ 
+--- a/widget/gtk/DMABufSurface.cpp
++++ b/widget/gtk/DMABufSurface.cpp
+@@ -21,6 +21,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <sys/time.h>
+ #include <unistd.h>
+ #ifdef HAVE_EVENTFD
+@@ -1978,6 +1979,46 @@
+   return ret;
+ }
+ 
++bool DMABufSurfaceYUV::GetVADRMPRIMESurfaceDescriptor(
++    VADRMPRIMESurfaceDescriptor& aDesc) {
++  if (mBufferPlaneCount != 2 || mFOURCCFormat != VA_FOURCC_NV12 ||
++      !mDmabufFds[0] || !mDmabufFds[1]) {
++    return false;
++  }
++  memset(&aDesc, 0, sizeof(aDesc));
++  aDesc.fourcc = VA_FOURCC_NV12;
++  aDesc.width = mWidthAligned[0];
++  aDesc.height = mHeightAligned[0];
++  // Planes usually live in one buffer object (VA exports one object with two
++  // layers; we hold a dup'ed fd per plane). Describe it the same way.
++  struct stat st0, st1;
++  const int fd0 = mDmabufFds[0]->GetHandle();
++  const int fd1 = mDmabufFds[1]->GetHandle();
++  const bool sameObject = fstat(fd0, &st0) == 0 && fstat(fd1, &st1) == 0 &&
++                          st0.st_ino == st1.st_ino;
++  aDesc.num_objects = sameObject ? 1 : 2;
++  aDesc.num_layers = 2;
++  const uint32_t layerFormat[2] = {DRM_FORMAT_R8, DRM_FORMAT_GR88};
++  for (uint32_t i = 0; i < aDesc.num_objects; i++) {
++    int fd = i == 0 ? fd0 : fd1;
++    off_t size = lseek(fd, 0, SEEK_END);
++    if (size <= 0) {
++      return false;
++    }
++    aDesc.objects[i].fd = fd;
++    aDesc.objects[i].size = size;
++    aDesc.objects[i].drm_format_modifier = mBufferModifiers[i];
++  }
++  for (int i = 0; i < 2; i++) {
++    aDesc.layers[i].drm_format = layerFormat[i];
++    aDesc.layers[i].num_planes = 1;
++    aDesc.layers[i].object_index[0] = sameObject ? 0 : i;
++    aDesc.layers[i].offset[0] = mOffsets[i];
++    aDesc.layers[i].pitch[0] = mStrides[i];
++  }
++  return true;
++}
++
+ bool DMABufSurfaceYUV::Create(const SurfaceDescriptor& aDesc) {
+   return ImportSurfaceDescriptor(aDesc);
+ }
+--- a/gfx/layers/opengl/DMABUFTextureHostOGL.cpp
++++ b/gfx/layers/opengl/DMABUFTextureHostOGL.cpp
+@@ -10,6 +10,7 @@
+ #include "mozilla/webrender/WebRenderAPI.h"
+ #include "mozilla/widget/DMABufFormats.h"
+ #include "mozilla/widget/DMABufSurface.h"
++#include "mozilla/WidgetUtilsGtk.h"
+ 
+ namespace mozilla::layers {
+ 
+@@ -196,6 +197,15 @@
+   bool supportsDirectComposition =
+       widget::GetGlobalDMABufFormats()->SupportsDirectComposition(
+           mSurface->GetFormat());
++#ifdef MOZ_X11
++  // X11 has no compositor layers; flagging NV12 video lets WebRender pass the
++  // external image through so RenderCompositorEGL can present full-screen
++  // video frames directly (VA-API) instead of compositing them.
++  if (widget::GdkIsX11Display() &&
++      mSurface->GetFormat() == gfx::SurfaceFormat::NV12) {
++    supportsDirectComposition = true;
++  }
++#endif
+ 
+   switch (mSurface->GetFormat()) {
+     case gfx::SurfaceFormat::R8G8B8X8:
+--- a/gfx/wr/webrender/src/composite.rs
++++ b/gfx/wr/webrender/src/composite.rs
+@@ -1749,6 +1749,18 @@
+     /// (calculated using the buffer age). Must be called before anything has been rendered
+     /// to the main framebuffer.
+     fn set_buffer_damage_region(&mut self, rects: &[DeviceIntRect]);
++
++    /// Present the external image (a video frame) directly into `dst` of the
++    /// window, bypassing composition (e.g. VA-API vaPutSurface on X11). Only
++    /// called when that video is the only thing on screen that changed. Returns
++    /// false if not supported, in which case the frame is composited normally.
++    fn try_present_external_surface(
++        &mut self,
++        _external_image_id: ExternalImageId,
++        _dst: DeviceIntRect,
++    ) -> bool {
++        false
++    }
+ }
+ 
+ /// Information about an opaque surface used to occlude tiles.
+--- a/gfx/wr/webrender/src/renderer/mod.rs
++++ b/gfx/wr/webrender/src/renderer/mod.rs
+@@ -3915,6 +3915,15 @@
+         // picture cache and texture cache targets will be updated.
+         // TODO(gw): Split Frame so that it's clearer when a composite
+         //           is occurring.
++        // Direct video present: when it succeeds, nothing is composited this
++        // frame. Treating it like a frame without a composite also forces a full
++        // redraw on the next composited frame, as the window content changed
++        // behind the GL swap chain's back.
++        let device_size = match device_size {
++            Some(size) if self.try_direct_present(&frame.composite_state, size) => None,
++            other => other,
++        };
++
+         let present_mode = device_size.and_then(|device_size| {
+             self.calculate_dirty_rects(
+                 buffer_age,
+--- a/gfx/wr/webrender/src/renderer/composite.rs
++++ b/gfx/wr/webrender/src/renderer/composite.rs
+@@ -1376,6 +1376,131 @@
+         }
+     }
+ 
++    /// Direct video present (Draw compositor): if the only change in this frame
++    /// is a single opaque, fully visible YUV video surface with an external image,
++    /// and nothing in front of it, hand that frame to the compositor client to
++    /// present directly instead of compositing the whole frame with GL.
++    pub(super) fn try_direct_present(
++        &mut self,
++        composite_state: &CompositeState,
++        device_size: DeviceIntSize,
++    ) -> bool {
++        let r = self.try_direct_present_impl(composite_state, device_size);
++        {
++            use std::sync::atomic::{AtomicUsize, Ordering};
++            static COUNTS: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
++            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
++            if std::env::var_os("MOZ_DBG_VSYNC").is_some() {
++                COUNTS[r as usize].fetch_add(1, Ordering::Relaxed);
++                let mut last = LAST.lock().unwrap();
++                let now = std::time::Instant::now();
++                let start = *last.get_or_insert(now);
++                if now.duration_since(start).as_secs_f32() >= 5.0 {
++                    let v: Vec<usize> = COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
++                    eprintln!("DBGELIG ok={} notdraw/redraw={} 2video/alpha={} noid={} not8bit={} videoclean={} clipped={} novideo={} tiledirty={} infront={} presentfail={}",
++                              v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
++                    *last = Some(now);
++                }
++            }
++        }
++        r == 0
++    }
++
++    fn try_direct_present_impl(
++        &mut self,
++        composite_state: &CompositeState,
++        device_size: DeviceIntSize,
++    ) -> u8 {
++        if !matches!(self.current_compositor_kind, CompositorKind::Draw { .. }) ||
++            self.debug_overlay_state.is_enabled || self.force_redraw {
++            return 1;
++        }
++        let mut video: Option<(api::ExternalImageId, DeviceIntRect, i32)> = None;
++        for tile in &composite_state.tiles {
++            if let CompositeTileSurface::ExternalSurface { external_surface_index } = tile.surface {
++                if video.is_some() || tile.kind != TileKind::Opaque {
++                    return 2;
++                }
++                let surface = &composite_state.external_surfaces[external_surface_index.0];
++                let id = match surface.external_image_id {
++                    Some(id) => id,
++                    None => return 3,
++                };
++                if !matches!(surface.color_data,
++                             ResolvedExternalSurfaceColorData::Yuv { channel_bit_depth: 8, .. }) {
++                    return 4;
++                }
++                if tile.local_dirty_rect.is_empty() {
++                    return 5; // video unchanged: the normal path has nothing to do
++                }
++                let rect = composite_state.get_device_rect(&tile.local_rect, tile.transform_index);
++                let fb = DeviceRect::from_size(device_size.to_f32());
++                let visible = rect.intersection_unchecked(&tile.device_clip_rect)
++                    .intersection_unchecked(&fb);
++                // Allow sub-pixel differences (rounding of the video box).
++                let tol = 2.0;
++                if visible.is_empty() ||
++                    (visible.min.x - rect.min.x).abs() > tol || (visible.min.y - rect.min.y).abs() > tol ||
++                    (visible.max.x - rect.max.x).abs() > tol || (visible.max.y - rect.max.y).abs() > tol {
++                    if std::env::var_os("MOZ_DBG_VSYNC").is_some() {
++                        use std::sync::atomic::{AtomicUsize, Ordering};
++                        static N: AtomicUsize = AtomicUsize::new(0);
++                        if N.fetch_add(1, Ordering::Relaxed) % 240 == 0 {
++                            eprintln!("DBGELIG clipped rect={:?} clip={:?} fb={:?}", rect, tile.device_clip_rect, fb);
++                        }
++                    }
++                    return 6; // clipped or partially off screen
++                }
++                video = Some((id, visible.round().to_i32(), tile.z_id.0));
++            }
++        }
++        let (id, dst, video_z) = match video {
++            Some(v) => v,
++            None => return 7,
++        };
++        let dst_f = dst.to_f32();
++        for tile in &composite_state.tiles {
++            if let CompositeTileSurface::ExternalSurface { .. } = tile.surface {
++                continue;
++            }
++            // Everything else must be unchanged since the last presented frame...
++            if !tile.local_dirty_rect.is_empty() {
++                return 8;
++            }
++            // ...and nothing may be drawn on top of the video.
++            // Smaller z ids are in front (z ids are assigned front to back).
++            if tile.z_id.0 < video_z {
++                let rect = composite_state
++                    .get_device_rect(&tile.local_rect, tile.transform_index)
++                    .intersection(&tile.device_clip_rect);
++                if let Some(rect) = rect {
++                    if rect.intersects(&dst_f) {
++                        if std::env::var_os("MOZ_DBG_VSYNC").is_some() {
++                            use std::sync::atomic::{AtomicUsize, Ordering};
++                            static N: AtomicUsize = AtomicUsize::new(0);
++                            if N.fetch_add(1, Ordering::Relaxed) % 240 == 0 {
++                                let kind = match tile.surface {
++                                    CompositeTileSurface::Texture { .. } => "texture",
++                                    CompositeTileSurface::Color { .. } => "color",
++                                    CompositeTileSurface::ExternalSurface { .. } => "external",
++                                };
++                                eprintln!("DBGELIG infront tile {} opaque={} z={} video_z={} rect={:?} valid={:?} video={:?} ntiles={}",
++                                          kind, tile.kind == TileKind::Opaque, tile.z_id.0, video_z, rect,
++                                          composite_state.get_device_rect(&tile.local_valid_rect, tile.transform_index),
++                                          dst_f, composite_state.tiles.len());
++                            }
++                        }
++                        return 9;
++                    }
++                }
++            }
++        }
++        match self.compositor_config.partial_present() {
++            Some(compositor) => if compositor.try_present_external_surface(id, dst) { 0 } else { 10 },
++            None => 10,
++        }
++    }
++
+     pub(super) fn composite_frame(
+         &mut self,
+         frame: &mut Frame,
+--- a/gfx/webrender_bindings/RenderCompositorEGL.cpp
++++ b/gfx/webrender_bindings/RenderCompositorEGL.cpp
+@@ -30,8 +30,214 @@
+ #  include "mozilla/widget/AndroidCompositorWidget.h"
+ #endif
+ 
++#ifdef MOZ_X11
++#  include <dlfcn.h>
++#  include <vector>
++#  include <X11/Xlib.h>
++#  include "X11UndefineNone.h"
++#  include "va/va.h"
++#  include "mozilla/TimeStamp.h"
++#  include "mozilla/WidgetUtilsGtk.h"
++#  include "mozilla/webrender/RenderDMABUFTextureHost.h"
++#  include "mozilla/webrender/RenderThread.h"
++#  include "mozilla/widget/DMABufSurface.h"
++#  include "mozilla/widget/GtkCompositorWidget.h"
++#endif
++
+ namespace mozilla::wr {
+ 
++#ifdef MOZ_X11
++// Presents decoded VA-API video frames (NV12 dmabufs) straight into the X11
++// window with vaPutSurface(): the GPU's video engine scales and converts the
++// frame, WebRender doesn't composite anything. X11 counterpart of handing the
++// video buffer to the Wayland compositor (NativeLayerWaylandExternal).
++#define DVP_LOG(...)                       \
++  do {                                     \
++    static int sDvpN = 0;                  \
++    if (sDvpN++ < 3) printf_stderr(__VA_ARGS__); \
++  } while (0)
++
++class DirectVideoPresenter {
++ public:
++  ~DirectVideoPresenter() {
++    if (mDpy) {
++      for (auto& e : mCache) {
++        mDestroySurfaces(mDpy, &e.mSurface, 1);
++      }
++      mTerminate(mDpy);
++    }
++    if (mX) {
++      XCloseDisplay(mX);
++    }
++  }
++
++  bool Present(DMABufSurfaceYUV* aSurface, Window aWindow,
++               const wr::DeviceIntRect& aDst) {
++    if (!Init()) {
++      DVP_LOG("DirectVideoPresenter: init failed\n");
++      return false;
++    }
++    VASurfaceID surface = GetVASurface(aSurface);
++    if (surface == VA_INVALID_SURFACE) {
++      DVP_LOG("DirectVideoPresenter: no VA surface (pid %u uid %u planes %d fourcc %x)\n",
++              aSurface->GetPID(), aSurface->GetUID(), aSurface->GetTextureCount(),
++              aSurface->GetFOURCCFormat());
++      return false;
++    }
++    const int w = aSurface->GetWidth(0);
++    const int h = aSurface->GetHeight(0);
++    const int dw = aDst.max.x - aDst.min.x;
++    const int dh = aDst.max.y - aDst.min.y;
++    if (w <= 0 || h <= 0 || dw <= 0 || dh <= 0 || dw > 32767 || dh > 32767) {
++      DVP_LOG("DirectVideoPresenter: bad size %dx%d -> %dx%d\n", w, h, dw, dh);
++      return false;
++    }
++    unsigned int flags = VA_FRAME_PICTURE;
++    flags |= aSurface->GetYUVColorSpace() == gfx::YUVColorSpace::BT601
++                 ? VA_SRC_BT601
++                 : VA_SRC_BT709;
++    VAStatus st = mPutSurface(mDpy, surface, aWindow, 0, 0, w, h, aDst.min.x,
++                              aDst.min.y, dw, dh, nullptr, 0, flags);
++    XFlush(mX);
++    if (st != VA_STATUS_SUCCESS) {
++      static int sLogged = 0;
++      if (sLogged++ < 5) {
++        printf_stderr("DirectVideoPresenter: vaPutSurface failed %d\n", st);
++      }
++    }
++    return st == VA_STATUS_SUCCESS;
++  }
++
++ private:
++  using GetDisplayFn = VADisplay (*)(Display*);
++  using InitializeFn = VAStatus (*)(VADisplay, int*, int*);
++  using TerminateFn = VAStatus (*)(VADisplay);
++  using CreateSurfacesFn = VAStatus (*)(VADisplay, unsigned int, unsigned int,
++                                        unsigned int, VASurfaceID*,
++                                        unsigned int, VASurfaceAttrib*,
++                                        unsigned int);
++  using DestroySurfacesFn = VAStatus (*)(VADisplay, VASurfaceID*, int);
++  using PutSurfaceFn = VAStatus (*)(VADisplay, VASurfaceID, Drawable, short,
++                                    short, unsigned short, unsigned short,
++                                    short, short, unsigned short,
++                                    unsigned short, VARectangle*, unsigned int,
++                                    unsigned int);
++
++  struct Entry {
++    uint32_t mPID;
++    uint32_t mUID;
++    int mWidth;
++    int mHeight;
++    VASurfaceID mSurface;
++    TimeStamp mLastUse;
++  };
++
++  bool Init() {
++    if (mInitTried) {
++      return mDpy != nullptr;
++    }
++    mInitTried = true;
++    void* va = dlopen("libva.so.2", RTLD_NOW | RTLD_LOCAL);
++    void* vaX11 = dlopen("libva-x11.so.2", RTLD_NOW | RTLD_LOCAL);
++    if (!va || !vaX11) {
++      printf_stderr("DirectVideoPresenter: libva/libva-x11 missing\n");
++      return false;
++    }
++    mGetDisplay = (GetDisplayFn)dlsym(vaX11, "vaGetDisplay");
++    mPutSurface = (PutSurfaceFn)dlsym(vaX11, "vaPutSurface");
++    mInitialize = (InitializeFn)dlsym(va, "vaInitialize");
++    mTerminate = (TerminateFn)dlsym(va, "vaTerminate");
++    mCreateSurfaces = (CreateSurfacesFn)dlsym(va, "vaCreateSurfaces");
++    mDestroySurfaces = (DestroySurfacesFn)dlsym(va, "vaDestroySurfaces");
++    if (!mGetDisplay || !mPutSurface || !mInitialize || !mTerminate ||
++        !mCreateSurfaces || !mDestroySurfaces) {
++      return false;
++    }
++    // Own connection: GTK's Xlib display belongs to the main thread.
++    mX = XOpenDisplay(nullptr);
++    if (!mX) {
++      printf_stderr("DirectVideoPresenter: XOpenDisplay failed\n");
++      return false;
++    }
++    VADisplay dpy = mGetDisplay(mX);
++    int major = 0, minor = 0;
++    VAStatus ist = dpy ? mInitialize(dpy, &major, &minor) : -1;
++    if (!dpy || ist != VA_STATUS_SUCCESS) {
++      printf_stderr("DirectVideoPresenter: vaInitialize failed %d\n", ist);
++      return false;
++    }
++    mDpy = dpy;
++    return true;
++  }
++
++  VASurfaceID GetVASurface(DMABufSurfaceYUV* aSurface) {
++    const TimeStamp now = TimeStamp::Now();
++    const uint32_t pid = aSurface->GetPID();
++    const uint32_t uid = aSurface->GetUID();
++    const int w = aSurface->GetWidthAligned(0);
++    const int h = aSurface->GetHeightAligned(0);
++    for (size_t i = 0; i < mCache.size();) {
++      Entry& e = mCache[i];
++      if (e.mPID == pid && e.mUID == uid && e.mWidth == w && e.mHeight == h) {
++        e.mLastUse = now;
++        return e.mSurface;
++      }
++      if ((now - e.mLastUse).ToSeconds() > 3.0) {
++        mDestroySurfaces(mDpy, &e.mSurface, 1);
++        mCache.erase(mCache.begin() + i);
++      } else {
++        i++;
++      }
++    }
++    if (!pid || !uid) {
++      return VA_INVALID_SURFACE;
++    }
++    VADRMPRIMESurfaceDescriptor desc;
++    if (!aSurface->GetVADRMPRIMESurfaceDescriptor(desc)) {
++      DVP_LOG("DirectVideoPresenter: descriptor failed\n");
++      return VA_INVALID_SURFACE;
++    }
++    VASurfaceAttrib attribs[2] = {};
++    attribs[0].type = VASurfaceAttribMemoryType;
++    attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
++    attribs[0].value.type = VAGenericValueTypeInteger;
++    attribs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
++    attribs[1].type = VASurfaceAttribExternalBufferDescriptor;
++    attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
++    attribs[1].value.type = VAGenericValueTypePointer;
++    attribs[1].value.value.p = &desc;
++    VASurfaceID surface = VA_INVALID_SURFACE;
++    if (mCreateSurfaces(mDpy, VA_RT_FORMAT_YUV420, desc.width, desc.height,
++                        &surface, 1, attribs, 2) != VA_STATUS_SUCCESS) {
++      static int sLogged = 0;
++      if (sLogged++ < 5) {
++        printf_stderr("DirectVideoPresenter: vaCreateSurfaces failed objs=%u w=%u h=%u mod=%llx\n",
++                      desc.num_objects, desc.width, desc.height,
++                      (unsigned long long)desc.objects[0].drm_format_modifier);
++      }
++      return VA_INVALID_SURFACE;
++    }
++    if (mCache.size() >= 32) {
++      mDestroySurfaces(mDpy, &mCache[0].mSurface, 1);
++      mCache.erase(mCache.begin());
++    }
++    mCache.push_back(Entry{pid, uid, w, h, surface, now});
++    return surface;
++  }
++
++  bool mInitTried = false;
++  Display* mX = nullptr;
++  VADisplay mDpy = nullptr;
++  GetDisplayFn mGetDisplay = nullptr;
++  PutSurfaceFn mPutSurface = nullptr;
++  InitializeFn mInitialize = nullptr;
++  TerminateFn mTerminate = nullptr;
++  CreateSurfacesFn mCreateSurfaces = nullptr;
++  DestroySurfacesFn mDestroySurfaces = nullptr;
++  std::vector<Entry> mCache;
++};
++#endif  // MOZ_X11
++
+ extern LazyLogModule gRenderThreadLog;
+ #define LOG(...) MOZ_LOG(gRenderThreadLog, LogLevel::Debug, (__VA_ARGS__))
+ 
+@@ -149,6 +355,27 @@
+ #endif
+ 
+   RenderedFrameId frameId = GetNextRenderFrameId();
++#ifdef MOZ_X11
++  {
++    static const bool sDbg = !!getenv("MOZ_DBG_VSYNC");
++    static int sDirect = 0, sSwap = 0, sTryFail = 0;
++    static TimeStamp sLast = TimeStamp::Now();
++    if (sDbg) {
++      if (mDirectPresented) sDirect++; else sSwap++;
++      sTryFail = mDbgTryFail;
++      double secs = (TimeStamp::Now() - sLast).ToSeconds();
++      if (secs >= 5.0) {
++        printf_stderr("DBGDIRECT direct=%.1f/s swap=%.1f/s tryfail_total=%d\n", sDirect / secs, sSwap / secs, sTryFail);
++        sDirect = 0; sSwap = 0; sLast = TimeStamp::Now();
++      }
++    }
++  }
++  if (mDirectPresented) {
++    // The video frame went straight to the window; nothing was composited.
++    mDirectPresented = false;
++    return frameId;
++  }
++#endif
+ #ifdef MOZ_WIDGET_GTK
+   if (mWidget->IsHidden()) {
+     return frameId;
+@@ -186,6 +413,41 @@
+   return frameId;
+ }
+ 
++#ifdef MOZ_X11
++bool RenderCompositorEGL::TryPresentExternalSurface(
++    wr::ExternalImageId aExternalImageId, const wr::DeviceIntRect& aDst) {
++  static const bool sEnabled = !getenv("MOZ_DISABLE_DIRECT_VIDEO");
++  if (!sEnabled || !widget::GdkIsX11Display()) {
++    return false;
++  }
++  auto* gtkWidget = mWidget->AsGTK();
++  if (!gtkWidget || mWidget->IsHidden() || !gtkWidget->XWindow()) {
++    return false;
++  }
++  RenderTextureHost* texture =
++      RenderThread::Get()->GetRenderTexture(aExternalImageId);
++  RenderDMABUFTextureHost* dmabuf =
++      texture ? texture->AsRenderDMABUFTextureHost() : nullptr;
++  if (!dmabuf) {
++    return false;
++  }
++  RefPtr<DMABufSurface> surface = dmabuf->GetSurface();
++  DMABufSurfaceYUV* yuv = surface ? surface->GetAsDMABufSurfaceYUV() : nullptr;
++  if (!yuv) {
++    return false;
++  }
++  if (!mDirectVideo) {
++    mDirectVideo = MakeUnique<DirectVideoPresenter>();
++  }
++  if (!mDirectVideo->Present(yuv, gtkWidget->XWindow(), aDst)) {
++    mDbgTryFail++;
++    return false;
++  }
++  mDirectPresented = true;
++  return true;
++}
++#endif
++
+ void RenderCompositorEGL::Pause() {
+   if (kIsAndroid) {
+     DestroyEGLSurface();
+--- a/gfx/webrender_bindings/src/bindings.rs
++++ b/gfx/webrender_bindings/src/bindings.rs
+@@ -1540,6 +1540,11 @@
+         rects: *const DeviceIntRect,
+         n_rects: usize,
+     );
++    fn wr_partial_present_compositor_try_present_external_surface(
++        compositor: *mut c_void,
++        external_image_id: ExternalImageId,
++        dst: DeviceIntRect,
++    ) -> bool;
+ }
+ 
+ pub struct WrCompositor(*mut c_void);
+@@ -2080,6 +2085,10 @@
+             wr_partial_present_compositor_set_buffer_damage_region(self.0, rects.as_ptr(), rects.len());
+         }
+     }
++
++    fn try_present_external_surface(&mut self, external_image_id: ExternalImageId, dst: DeviceIntRect) -> bool {
++        unsafe { wr_partial_present_compositor_try_present_external_surface(self.0, external_image_id, dst) }
++    }
+ }
+ 
+ /// A wrapper around a strong reference to a Shaders object, and around the
+--- a/gfx/webrender_bindings/RenderCompositorEGL.h
++++ b/gfx/webrender_bindings/RenderCompositorEGL.h
+@@ -44,6 +44,10 @@
+   uint32_t GetMaxPartialPresentRects() override;
+   bool ShouldDrawPreviousPartialPresentRegions() override;
+   size_t GetBufferAge() const override;
++#ifdef MOZ_X11
++  bool TryPresentExternalSurface(wr::ExternalImageId aExternalImageId,
++                                 const wr::DeviceIntRect& aDst) override;
++#endif
+   void SetBufferDamageRegion(const wr::DeviceIntRect* aRects,
+                              size_t aNumRects) override;
+ 
+@@ -59,6 +63,12 @@
+   RefPtr<gl::GLContext> mGL;
+ 
+   EGLSurface mEGLSurface;
++#ifdef MOZ_X11
++  // Set when this frame's video was presented directly (no swap needed).
++  bool mDirectPresented = false;
++  int mDbgTryFail = 0;
++  UniquePtr<class DirectVideoPresenter> mDirectVideo;
++#endif
+ 
+   // Whether we are in the process of handling a NEW_SURFACE error. On Android
+   // this is used to allow the widget an opportunity to recover from the first
+--- a/gfx/webrender_bindings/RenderCompositor.cpp
++++ b/gfx/webrender_bindings/RenderCompositor.cpp
+@@ -196,6 +196,13 @@
+   compositor->SetBufferDamageRegion(aRects, aNRects);
+ }
+ 
++bool wr_partial_present_compositor_try_present_external_surface(
++    void* aCompositor, wr::ExternalImageId aExternalImageId,
++    wr::DeviceIntRect aDst) {
++  RenderCompositor* compositor = static_cast<RenderCompositor*>(aCompositor);
++  return compositor->TryPresentExternalSurface(aExternalImageId, aDst);
++}
++
+ /* static */
+ UniquePtr<RenderCompositor> RenderCompositor::Create(
+     const RefPtr<widget::CompositorWidget>& aWidget, nsACString& aError) {
+--- a/gfx/webrender_bindings/moz.build
++++ b/gfx/webrender_bindings/moz.build
+@@ -136,6 +136,7 @@
+ ]
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++    LOCAL_INCLUDES += ["/media/mozva"]
+ 
+ COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]
+ 
+--- a/gfx/webrender_bindings/RenderCompositor.h
++++ b/gfx/webrender_bindings/RenderCompositor.h
+@@ -218,6 +218,14 @@
+   virtual void SetBufferDamageRegion(const wr::DeviceIntRect* aRects,
+                                      size_t aNumRects) {}
+ 
++  // Present the external image (a video frame) directly into aDst of the
++  // window instead of compositing this frame. WebRender only asks when that
++  // video is the only change on screen. EndFrame() must then not present.
++  virtual bool TryPresentExternalSurface(wr::ExternalImageId aExternalImageId,
++                                         const wr::DeviceIntRect& aDst) {
++    return false;
++  }
++
+   // Whether the surface origin is top-left.
+   virtual bool SurfaceOriginIsTopLeft() { return false; }
+ 

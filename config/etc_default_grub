@@ -1,0 +1,4 @@
+GRUB_TIMEOUT=1
+GRUB_DISABLE_SUBMENU=y
+GRUB_DISABLE_RECOVERY=true
+GRUB_CMDLINE_LINUX_DEFAULT="modules=sd-mod,usb-storage,ext4 quiet rootfstype=ext4 workqueue.power_efficient=1 nmi_watchdog=0 nowatchdog block.events_dfl_poll_msecs=0 kfence.sample_interval=0"

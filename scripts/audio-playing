@@ -1,0 +1,3 @@
+#!/bin/sh
+# audio-playing - exit 0 if any PipeWire output is playing (sink state RUNNING), 1 otherwise
+runuser -u tarilka0gg -- env XDG_RUNTIME_DIR=/run/user/1000 pactl list short sinks 2>/dev/null | grep -q "RUNNING"

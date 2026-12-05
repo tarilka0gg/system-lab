@@ -1,0 +1,11 @@
+#!/bin/sh
+# nchat-open FILE - open an nchat attachment: pictures/stickers in nsxiv, video/audio/video-stickers in mpv
+f=$1
+[ -e "$f" ] || exit 1
+case "$(printf %s "$f" | tr A-Z a-z)" in
+  *.jpg|*.jpeg|*.png|*.webp|*.bmp|*.heic) exec setsid nsxiv -b "$f" ;;
+  *.gif) exec setsid nsxiv -a -b "$f" ;;
+  *.mp4|*.webm|*.mkv|*.mov|*.avi|*.mp3|*.ogg|*.oga|*.opus|*.m4a|*.wav|*.flac) exec setsid mpv --really-quiet "$f" ;;
+  *.tgs) exec setsid st -e sh -c "echo animated Telegram sticker (.tgs): no player for this format; read x" ;;
+  *) exec setsid firefox "$f" ;;
+esac

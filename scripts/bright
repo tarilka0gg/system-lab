@@ -1,0 +1,19 @@
+#!/bin/sh
+# screen brightness: bright up|down|set <percent>|get|menu   (1 % steps below 10 %, 5 % above; never below 1 %)
+B=/sys/class/backlight/intel_backlight
+read max < $B/max_brightness; read cur < $B/brightness
+pct=$(( (cur * 100 + max / 2) / max ))
+setp() { p=$1; [ "$p" -lt 1 ] && p=1; [ "$p" -gt 100 ] && p=100
+         v=$(( p * max / 100 )); [ "$v" -lt 1 ] && v=1; echo $v > $B/brightness
+         p_=$(cat /tmp/vxwm-status.$(id -u).pid 2>/dev/null); [ -n "$p_" ] && kill -USR1 "$p_" 2>/dev/null; :; }
+case "$1" in
+  up)   if [ "$pct" -lt 10 ]; then setp $((pct + 1)); else setp $((pct + 5)); fi ;;
+  down) if [ "$pct" -le 10 ]; then setp $((pct - 1)); else setp $((pct - 5)); fi ;;
+  set)  setp "${2:?percent}" ;;
+  get)  echo $pct ;;
+  menu) pidof rofi >/dev/null && { pkill -x rofi; exit 0; }
+        c=$(printf '1\n2\n3\n5\n10\n20\n35\n50\n75\n100\n' | rofi -dmenu -i -p "Brightness ${pct}%" \
+            -theme-str 'window { location: north east; anchor: north east; x-offset: -6px; y-offset: 26px; width: 220px; } listview { lines: 10; }') || exit 0
+        c=${c%%%}; case "$c" in ''|*[!0-9]*) exit 1 ;; esac; setp "$c" ;;
+  *) echo "usage: bright up|down|set N|get|menu" >&2; exit 2 ;;
+esac

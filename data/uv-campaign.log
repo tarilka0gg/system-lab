@@ -1,0 +1,58 @@
+20:12:56 START core=-70 cache=0
+20:12:56   mailbox: core -70.3 mV, cache 0.0 mV
+20:21:03   allcore=PASS vcore=754 freq=1799 temp=70
+20:26:03   single=PASS vcore=736 freq=1700
+20:30:03   idle survived 240s
+20:30:03 VERDICT core=-70: PASS
+20:30:03 START core=-80 cache=0
+20:30:03   mailbox: core -80.1 mV, cache 0.0 mV
+20:38:07   allcore=PASS vcore=754 freq=1800 temp=70
+20:43:08   single=PASS vcore=782 freq=1799
+20:47:08   idle survived 240s
+20:47:08 VERDICT core=-80: PASS
+20:47:08 START core=-90 cache=0
+20:47:08   mailbox: core -89.8 mV, cache 0.0 mV
+20:55:12   allcore=PASS vcore=754 freq=1799 temp=70
+20:55:40 STOPPED by operator after -90 allcore PASS (vcore stuck at 754 mV: cache plane holds the shared rail); offset reset to 0
+20:58:42 ===== new campaign: CORE=CACHE =====
+20:58:42 START core=-70 cache=-70
+20:58:42   mailbox: core -70.3 mV, cache -70.3 mV
+21:06:51   allcore=PASS vcore=719 freq=1900 temp=70
+21:11:52   single=PASS vcore=719 freq=1899
+21:15:52   idle survived 240s
+21:15:52 VERDICT core=-70: PASS
+21:15:52 START core=-80 cache=-80
+21:15:52   mailbox: core -80.1 mV, cache -80.1 mV
+21:24:00   allcore=PASS vcore=726 freq=1899 temp=70
+21:29:01   single=PASS vcore=710 freq=1900
+21:33:01   idle survived 240s
+21:33:01 VERDICT core=-80: PASS
+21:33:01 START core=-90 cache=-90
+21:33:01   mailbox: core -89.8 mV, cache -89.8 mV
+21:41:07   allcore=PASS vcore=717 freq=1999 temp=70
+21:46:08   single=PASS vcore=723 freq=2000
+21:50:08   idle survived 240s
+21:50:08 VERDICT core=-90: PASS
+21:50:08 START core=-100 cache=-100
+21:50:08   mailbox: core -99.6 mV, cache -99.6 mV
+21:58:12   allcore=PASS vcore=708 freq=2099 temp=70
+22:03:13   single=PASS vcore=708 freq=2000
+22:07:13   idle survived 240s
+22:07:13 VERDICT core=-100: PASS
+22:07:13 START core=-110 cache=-110
+22:07:13   mailbox: core -110.4 mV, cache -110.4 mV
+22:15:23   allcore=PASS vcore=717 freq=2100 temp=70
+22:20:23   single=PASS vcore=750 freq=2100
+22:24:12 (after reboot) core=-110 cache=-110: kernel panic during idle stage -> FAIL_IDLE
+22:24:12 ===== LONG VALIDATION core=-85 cache=-85 (idle 1800s, allcore 1200s, single 600s)
+22:24:12   mailbox: core -85.0 mV, cache -85.0 mV
+22:29:12   idle 300s ok
+22:34:12   idle 600s ok
+22:39:12   idle 900s ok
+22:44:12   idle 1200s ok
+22:49:12   idle 1500s ok
+22:54:12   idle 1800s ok
+23:14:30   allcore=PASS
+23:24:39   single=PASS
+23:24:39 VERDICT long core=-85: PASS (offset left at -85 until reboot)
+23:24:39 DONE

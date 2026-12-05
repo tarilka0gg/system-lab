@@ -1,0 +1,5 @@
+#!/bin/sh
+# rofi from the bar menus: start only after the mouse button that chose the previous entry is released
+# (see /usr/local/bin/waitrelease); otherwise the release closed the new menu at once.
+/usr/local/bin/waitrelease 2>/dev/null
+exec /usr/bin/rofi "$@"

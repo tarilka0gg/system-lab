@@ -1,0 +1,14 @@
+export MOZ_USE_XINPUT2=1
+[ -f $HOME/.Xresources ] && xrdb -merge $HOME/.Xresources
+# session D-Bus (Firefox, PipeWire, Bluetooth audio) and the sound server
+eval "$(dbus-launch --sh-syntax --exit-with-session)"
+/usr/libexec/pipewire-launcher &
+setxkbmap -layout us,ua -option grp:caps_toggle,lv3:ralt_switch
+xset r rate 200 75
+xwallpaper --zoom ~/.local/share/wallpaper.jpg
+vxwm-status &
+~/src/gestured/gestured >/dev/null 2>&1 &
+/home/tarilka0gg/src/idledim/idledim &
+/usr/local/bin/syncthing serve --no-browser --no-restart --home=$HOME/.config/syncthing --gui-address=http://127.0.0.1:8384 --log-file=$HOME/.local/state/syncthing.log >/dev/null 2>&1 &
+(sleep 1; vxwm-shortcuts) &
+exec vxwm

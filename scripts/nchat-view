@@ -1,0 +1,21 @@
+#!/bin/sh
+# nchat-view FILE - show an nchat attachment inside the terminal (sixel in xterm/`chat`, coloured blocks elsewhere);
+# any key returns to nchat. Video, voice and video stickers go to mpv; other files to nchat-open.
+f=$1
+[ -e "$f" ] || exit 1
+case "$(printf %s "$f" | tr A-Z a-z)" in
+  *.jpg|*.jpeg|*.png|*.webp|*.gif|*.bmp|*.heic|*.avif|*.jxl) ;;
+  *) exec /usr/local/bin/nchat-open "$f" ;;
+esac
+fmt=symbols; case "$TERM" in xterm*) fmt=sixels ;; esac
+set -- $(stty size 2>/dev/null); rows=${1:-24}; cols=${2:-80}
+printf "\033[?1049h\033[H\033[2J"           # alternate screen, so nchat comes back intact
+chafa --probe=off -f $fmt --animate=on --duration=inf --align=center,center --size=${cols}x$((rows - 1)) "$f" &
+p=$!
+printf "\033[%d;1H\033[2m  any key: back\033[0m" "$rows"
+old=$(stty -g); stty -icanon -echo
+# drop anything already queued (terminal replies, the key that opened this), then wait for a real key
+sleep 0.3; stty min 0 time 1; while [ -n "$(dd bs=64 count=1 2>/dev/null)" ]; do :; done
+stty min 1 time 0; dd bs=1 count=1 >/dev/null 2>&1; stty "$old"
+kill $p 2>/dev/null; wait $p 2>/dev/null
+printf "\033[2J\033[?1049l"

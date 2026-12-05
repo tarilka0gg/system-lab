@@ -1,0 +1,266 @@
+#!/bin/sh
+# powerd - switches between "normal" and "powersave" profiles. See /etc/powerd.conf.
+. /etc/powerd.conf
+PS=/sys/class/power_supply
+RUN=/run/powerd; mkdir -p $RUN
+CPU=/sys/devices/system/cpu
+RAPL=/sys/class/powercap/intel-rapl:0
+log(){ logger -t powerd "$*"; }
+w(){ [ -w "$1" ] && echo "$2" > "$1" 2>/dev/null; }
+
+always() {   # no speed cost: applied in both modes
+    w /sys/module/pcie_aspm/parameters/policy powersupersave
+    for h in /sys/class/scsi_host/host*/link_power_management_policy; do w $h med_power_with_dipm; done
+    for c in /sys/bus/usb/devices/*/power/control /sys/bus/pci/devices/*/power/control; do w $c auto; done
+    for c in /sys/class/ata_port/ata*/device/power/control /sys/class/scsi_disk/*/device/power/control; do w $c auto; done
+    w /sys/module/snd_hda_intel/parameters/power_save 1
+    # user wants the power LED and the red lid dot off (the EC may relight them after resume/plug, so re-applied)
+    w /sys/class/leds/tpacpi::power/brightness 0
+    w /sys/class/leds/tpacpi::lid_logo_dot/brightness 0
+    w /sys/module/snd_hda_intel/parameters/power_save_controller Y
+    w /proc/sys/kernel/nmi_watchdog 0
+    # forking tools only every 10 min (tick 0, 60, 120 ...); the sysfs writes above are shell built-ins
+    if [ $(( ${tick:-0} % 60 )) -eq 0 ]; then
+        iw dev wlan0 set power_save on 2>/dev/null
+        ethtool -s eth0 wol d 2>/dev/null
+    fi
+    w /sys/class/net/eth0/device/power/wakeup disabled
+}
+undervolt() {
+    [ "$UV_APPLY" = yes ] || return 0
+    modprobe msr 2>/dev/null
+    /usr/local/bin/uvplane.py set 0 "$UV_CORE" >/dev/null && /usr/local/bin/uvplane.py set 2 "$UV_CACHE" >/dev/null && /usr/local/bin/uvplane.py set 1 "$UV_GPU" >/dev/null
+}
+uv_ok() {    # true if the mailbox still holds our offsets (they reset after sleep)
+    [ "$UV_APPLY" = yes ] || return 0
+    cur=$(/usr/local/bin/uvplane.py read 2>/dev/null)
+    case "$cur" in "core $UV_CORE"*"gpu $UV_GPU"*"cache $UV_CACHE"*) return 0;; "core $UV_CORE.0"*"gpu $UV_GPU.0"*"cache $UV_CACHE.0"*) return 0;; esac
+    # tolerate rounding (e.g. -85.0 vs -85)
+    set -- $cur; c=${2%.*}; g=${4%.*}; k=${6%.*}
+    [ "$c" = "$UV_CORE" ] && [ "$g" = "$UV_GPU" ] && [ "$k" = "$UV_CACHE" ]
+}
+pin_bg() {   # keep background work on core 0 so the other cores can stay asleep
+    [ -n "$BG_CPUS" ] || return 0
+    m=0; for c in $(echo $BG_CPUS | tr , " "); do m=$(( m | (1 << c) )); done
+    w /proc/irq/default_smp_affinity $(printf %x $m)
+    for i in /proc/irq/*/smp_affinity_list; do w $i "$BG_CPUS"; done
+    w /sys/devices/virtual/workqueue/cpumask $(printf %x $m)
+    # kernel threads that accept an affinity (RCU offload/GP, memory reclaim/compaction): keep them on core 0 too
+    for p in /proc/[0-9]*; do read c < $p/comm 2>/dev/null || continue
+        case "$c" in rcu_preempt|rcu_exp*|rcuog/*|rcuop/*|kcompactd*|kswapd*|khugepaged|oom_reaper) taskset -p -c "$BG_CPUS" ${p#/proc/} >/dev/null 2>&1 ;; esac
+    done
+    for n in $BG_PROCS; do
+        for p in $(pgrep -x "$n"; pgrep -f "/$n( |\$)"); do taskset -a -p -c "$BG_CPUS" "$p" >/dev/null 2>&1; done
+    done
+}
+cores(){ for c in $SAVE_OFFLINE_CPUS; do w $CPU/cpu$c/online "$1"; done; }
+maxf(){ for p in $CPU/cpufreq/policy*; do read mx < $p/cpuinfo_max_freq; f=$1; [ "$f" = max ] && f=$mx; w $p/scaling_max_freq "$f"; done; }
+gpumax(){ for g in /sys/class/drm/card*/gt_max_freq_mhz; do f=$1; [ "$f" = max ] && read f < ${g%/*}/gt_RP0_freq_mhz; c=${g%/*}; if [ "$1" = max ]; then w $g "$f"; w $c/gt_boost_freq_mhz "$f"; else w $c/gt_boost_freq_mhz "$f"; w $g "$f"; fi; done; }
+epp(){ for p in $CPU/cpufreq/policy*; do w $p/energy_performance_preference "$1"; done; }
+pl(){ w $RAPL/constraint_0_power_limit_uw $(( $1 * 1000000 )); w $RAPL/constraint_1_power_limit_uw $(( $2 * 1000000 )); }
+
+apply() {    # $1 = normal | save
+    if [ "$1" = save ]; then
+        [ -n "$SAVE_MAX_MHZ" ] && maxf $(( SAVE_MAX_MHZ * 1000 ))
+        cores 0
+        [ -n "$SAVE_GPU_MAX_MHZ" ] && gpumax "$SAVE_GPU_MAX_MHZ"
+        epp "$SAVE_EPP"; pl "$SAVE_PL1" "$SAVE_PL2"
+        w /proc/sys/vm/dirty_writeback_centisecs 6000; w /proc/sys/vm/laptop_mode 5
+    else
+        cores 1; sleep 1
+        maxf max; gpumax max
+        epp "$NORMAL_EPP"; pl "$NORMAL_PL1" "$NORMAL_PL2"
+        w /proc/sys/vm/dirty_writeback_centisecs 1500; w /proc/sys/vm/laptop_mode 0
+    fi
+    echo "$1" > $RUN/mode
+}
+
+# ---- battery extras: hardware that idles expensively on this T480 ----
+TB=/sys/bus/pci/devices/0000:04:00.0
+tb_busy() {   # something on the USB-C/Thunderbolt port?
+    ls /sys/bus/thunderbolt/devices 2>/dev/null | grep -qvE '^(domain0|0-0)$' && return 0
+    for b in /sys/bus/pci/devices/0000:3c:00.0/usb*; do ls $b 2>/dev/null | grep -qE '^[0-9]+-[0-9]+$' && return 0; done
+    return 1
+}
+sd_busy() { s=0; read s < /sys/block/sdb/size 2>/dev/null; [ "${s:-0}" -gt 0 ]; }
+extras_off() {
+    if [ "$BAT_TB_OFF" = yes ] && [ -e $TB ] && ! tb_busy; then echo 1 > $TB/remove 2>/dev/null && log "Thunderbolt controller removed (battery)"; fi
+    if [ "$BAT_SDREADER_OFF" = yes ] && [ -e /sys/bus/usb/devices/2-3/2-3:1.0/driver ] && ! sd_busy; then
+        echo 2-3 > /sys/bus/usb/drivers/usb/unbind 2>/dev/null && log "SD card reader off (battery)"; fi
+}
+extras_on() {
+    [ -e $TB ] || { echo 1 > /sys/bus/pci/rescan; log "Thunderbolt controller back"; }
+    [ -e /sys/bus/usb/devices/2-3/2-3:1.0/driver ] || { echo 2-3 > /sys/bus/usb/drivers/usb/bind 2>/dev/null && log "SD card reader back"; }
+}
+
+# TUI monitors whose terminal was closed keep running (a root btop survives the hangup and spins): close them.
+# Only processes adopted by init (parent PID 1) - a btop in an open terminal is never touched.
+reap_orphan_tui() {
+    for p in $(pgrep -x btop; pgrep -x htop; pgrep -x top); do
+        pp=$(awk '/^PPid:/{print $2}' /proc/$p/status 2>/dev/null)
+        [ "$pp" = 1 ] && { kill $p 2>/dev/null && log "closed orphaned $(cat /proc/$p/comm 2>/dev/null || echo tui) pid $p (its terminal was closed)"; }
+    done
+}
+
+# ---- merged from eth-watch: take eth0 down when the cable is out (traffic moves to Wi-Fi), up when plugged ----
+eth_last=""
+eth_check() {
+    c=0; read c < /sys/class/net/eth0/carrier 2>/dev/null
+    [ "$c" = "$eth_last" ] && return
+    if [ "$c" = 1 ]; then logger -t powerd "eth0 cable in: ifup"; ifup -f eth0 >/dev/null 2>&1
+    elif [ -n "$eth_last" ] || [ "$c" = 0 ]; then logger -t powerd "eth0 cable out: ifdown"; ifdown -f eth0 >/dev/null 2>&1; ip addr flush dev eth0; ip link set eth0 up; fi
+    eth_last=$c
+}
+# ---- merged from batlog: battery log every 30 s for real-capacity measurement (batreport) ----
+BL=/var/log/batlog.csv
+batlog_line() {
+    [ -f $BL ] || echo "epoch,ac,b0_status,b0_pct,b0_e_uwh,b0_p_uw,b0_v_uv,b1_status,b1_pct,b1_e_uwh,b1_p_uw,b1_v_uv" > $BL
+    read a < $PS/AC/online; l="$(date +%s),$a"
+    for b in BAT0 BAT1; do read s < $PS/$b/status; read c < $PS/$b/capacity; read e < $PS/$b/energy_now; read p < $PS/$b/power_now; read v < $PS/$b/voltage_now; l="$l,$s,$c,$e,$p,$v"; done
+    echo "$l" >> $BL
+}
+# ---- average battery draw for the bar (last 10 samples = 5 min, battery only; the bar reads $RUN/avg_uw) ----
+pw_win=""
+avg_power() {
+    if [ "$ac" = 1 ]; then pw_win=""; rm -f $RUN/avg_uw; return 0; fi
+    t=0; for b in BAT0 BAT1; do p=0; read p < $PS/$b/power_now 2>/dev/null; t=$((t + ${p:-0})); done
+    [ "$t" -gt 0 ] || return 0
+    set -- $pw_win $t; while [ $# -gt 10 ]; do shift; done; pw_win="$*"
+    sum=0; for v; do sum=$((sum + v)); done
+    echo $((sum / $#)) > $RUN/avg_uw
+}
+# ---- timer slack: let the kernel bundle background timers (up to 2 s late) with wakeups that happen anyway ----
+slack() {
+    # 2 s timer slack ONLY for background services: root processes without a terminal, plus a few known
+    # background helpers of the user. Everything in the user's session (shell, terminal apps, browser, menus,
+    # anything with a terminal) gets the normal 50 us slack back - slack is inherited, so it must be reset.
+    for p in /proc/[0-9]*; do
+        [ -e $p/exe ] || continue                                            # kernel threads
+        read comm < $p/comm 2>/dev/null || continue
+        # shell built-ins only (no sed/awk per process: that was ~340 forks a minute)
+        read -r st < $p/stat 2>/dev/null || continue
+        set -- ${st##*) }
+        tty=${5:-0}; pol=${39:-0}; uid=""
+        while read -r k v _; do [ "$k" = "Uid:" ] && { uid=$v; break; }; done < $p/status 2>/dev/null
+        bg=0
+        if [ "$pol" = 0 ] && [ "$tty" = 0 ]; then
+            case "$comm" in
+                wpa_supplicant) w $p/timerslack_ns 100000000; continue ;;
+                Xorg|vxwm|pipewire*|wireplumber|libinput*|dbus-launch|xinit|startx) bg=0 ;;
+                vxwm-status|homectl|homectl-adopt|homectl-launch|powerd|sleep|syncthing) bg=1 ;;
+                *) [ "$uid" = 0 ] && bg=1 ;;
+            esac
+        fi
+        v=50000; [ $bg = 1 ] && v=2000000000
+        # every thread: slack is per thread and inherited, so threads made before a reset keep the old value
+        for t in $p/task/*; do t=/proc/${t##*/}/timerslack_ns; read cur < $t 2>/dev/null; [ "$cur" = $v ] || w $t $v; done
+    done
+}
+
+# ---- panel refresh by battery level (user rule: 48 Hz on battery below 50 % combined, otherwise 60 Hz) ----
+cur_rate=""
+refresh_check() {
+    [ -n "$LOW_REFRESH" ] && [ -S /tmp/.X11-unix/X0 ] || return 0
+    en=0; ef=0; for b in $PS/BAT*; do read e < $b/energy_now 2>/dev/null && en=$((en+e)); read f < $b/energy_full 2>/dev/null && ef=$((ef+f)); done
+    want_rate=$NORMAL_REFRESH
+    [ "$ac" = 0 ] && [ "$ef" -gt 0 ] && [ $((en * 100 / ef)) -lt "${LOW_REFRESH_BELOW:-50}" ] && want_rate=$LOW_REFRESH
+    [ "$want_rate" = "$cur_rate" ] && return 0
+    su tarilka0gg -s /bin/sh -c "DISPLAY=:0 XAUTHORITY=/home/tarilka0gg/.Xauthority xrandr --output eDP-1 --mode 1920x1080 --rate $want_rate" >/dev/null 2>&1 \
+        && { cur_rate=$want_rate; log "panel refresh -> $want_rate Hz (battery $((en * 100 / ef)) %, ac=$ac)"; }
+}
+
+# ---- screen idle: dim after IDLE_DIM_*, panel off after IDLE_OFF_* (idledim does the dimming) ----
+cur_idle=""
+idle_check() {
+    [ -n "$IDLE_DIM_BAT" ] && [ -S /tmp/.X11-unix/X0 ] || return 0
+    if [ "$ac" = 0 ]; then dm=$IDLE_DIM_BAT; of=$IDLE_OFF_BAT; else dm=$IDLE_DIM_AC; of=$IDLE_OFF_AC; fi
+    [ "$dm/$of" = "$cur_idle" ] && return 0
+    su tarilka0gg -s /bin/sh -c "DISPLAY=:0 XAUTHORITY=/home/tarilka0gg/.Xauthority xset s $dm 0 s blank dpms 0 0 $of +dpms" 2>/dev/null \
+        && { cur_idle="$dm/$of"; log "screen idle: dim after ${dm}s, off after ${of}s (ac=$ac)"; }
+}
+# ---- deep audio buffers on battery (PipeWire force-quantum; no restart, music keeps playing) ----
+cur_q=""
+audio_check() {
+    [ -n "$BAT_AUDIO_QUANTUM" ] && [ -S /run/user/1000/pipewire-0 ] || return 0
+    want_q=0; [ "$ac" = 0 ] && want_q=$BAT_AUDIO_QUANTUM
+    # su + pw-metadata wake PipeWire: ask only when the wanted value changes, else every 10 min (PipeWire restart)
+    [ "$want_q" = "$cur_q" ] && [ $((tick % (tpm * 10))) -ne 0 ] && return 0
+    got=$(su tarilka0gg -s /bin/sh -c "XDG_RUNTIME_DIR=/run/user/1000 pw-metadata -n settings 0 clock.force-quantum" 2>/dev/null | grep -o "value:'[0-9]*'" | tr -dc 0-9)
+    [ "${got:-0}" = "$want_q" ] && { cur_q=$want_q; return 0; }
+    su tarilka0gg -s /bin/sh -c "XDG_RUNTIME_DIR=/run/user/1000 pw-metadata -n settings 0 clock.force-quantum $want_q" >/dev/null 2>&1 \
+        && { [ "$cur_q" != "$want_q" ] && log "audio buffer (PipeWire quantum) -> $want_q (ac=$ac)"; cur_q=$want_q; }
+}
+
+# "powerd early": one shot from the sysinit runlevel (powerd-early service), seconds before the daemon starts.
+# Boot always begins in powersave (on AC the daemon switches to normal after AC_NORMAL_AFTER_MIN anyway).
+if [ "$1" = early ]; then
+    always; undervolt; apply save
+    read ac_ < $PS/AC/online 2>/dev/null || ac_=1
+    [ "$ac_" = 0 ] && extras_off
+    w /proc/sys/vm/dirty_writeback_centisecs 6000
+    exit 0
+fi
+
+always; undervolt; pin_bg; slack
+# USR1 (from the acpid handler on ac_adapter events) = run the loop now instead of at the next beat
+echo $$ > $RUN/pid; trap ":" USR1
+# ticks per minute: the schedules below are in minutes whatever POLL is
+tpm=$(( 60 / POLL )); [ $tpm -lt 1 ] && tpm=1; t30=$(( (30 + POLL - 1) / POLL ))
+read u0 _ < /proc/uptime; woff=$(( $(date +%s) - ${u0%.*} ))
+extras=""
+mode=""; plugged_since=""; unplugged_since=""; tick=0
+# keep the "on AC since" time across powerd restarts (same boot: /run is cleared at reboot)
+[ -f $RUN/plugged_since.saved ] && read plugged_since < $RUN/plugged_since.saved
+while :; do
+    read up _ < /proc/uptime; up=${up%.*}
+    # AC/online only after an acpid ac_adapter event (/run/powerd/ac-event), at start, and once a minute as a safety net
+    if [ -z "$ac" ] || [ -f $RUN/ac-event ] || [ $((tick % tpm)) -eq 0 ]; then
+        rm -f $RUN/ac-event; read ac < $PS/AC/online 2>/dev/null || ac=0
+    fi
+    # share the AC state: reading AC/online runs an ACPI method with EC transactions every time (not cached)
+    [ "$ac" = "$ac_shared" ] || { echo "$ac" > $RUN/ac; ac_shared=$ac; }
+    ov=""; [ -f $RUN/override ] && read ov < $RUN/override
+    if [ "$ac" = 1 ]; then
+        unplugged_since=""; [ -z "$plugged_since" ] && { plugged_since=$up; echo $up > $RUN/plugged_since.saved; }
+        m=$(( (up - plugged_since) / 60 ))
+        if [ $m -ge "$AC_NORMAL_AFTER_MIN" ]; then want=normal; why="on AC for ${m} min"
+        else want=save; why="on AC for ${m} min (normal after ${AC_NORMAL_AFTER_MIN} min)"; fi
+    else
+        plugged_since=""; rm -f $RUN/plugged_since.saved; [ -z "$unplugged_since" ] && unplugged_since=$up
+        s=$(( up - unplugged_since ))
+        if [ -z "$mode" ] || [ $s -ge "$UNPLUG_DELAY" ]; then want=save; why="on battery"
+        else want=$mode; why="unplugged ${s}s ago (powersave after ${UNPLUG_DELAY}s)"; fi
+    fi
+    case "$ov" in normal|save) want=$ov; why="manual override ($ov)";; esac
+    # battery extras: off once settled on battery, back on AC or when asked ("usbc on" / "sdcard on" create /run/powerd/extras-hold)
+    if [ "$ac" = 0 ] && [ "$why" = "on battery" ] && [ ! -f $RUN/extras-hold ]; then [ "$extras" = off ] || { extras_off; extras=off; }
+    elif [ "$extras" != on ]; then extras_on; extras=on; fi
+    [ "$ac" = 1 ] && rm -f $RUN/extras-hold
+    if [ "$want" != "$mode" ]; then apply "$want"; log "mode -> $want ($why)"; mode=$want; fi
+    echo "$why" > $RUN/reason
+    tick=$((tick + 1))
+    if [ $((tick % (tpm * 2))) -eq 0 ]; then   # about once a minute: re-apply undervolt + always-settings if lost (sleep/resume, new USB device)
+        uv_ok || { undervolt; log "undervolt re-applied"; }
+        always; [ $((tick % (tpm * 10))) -eq 0 ] && pin_bg; reap_orphan_tui; slack
+    fi
+    eth_check
+    # lid closed on battery while audio played (acpid left /run/powerd/lid-audio): suspend after 60 s of silence
+    if [ -f $RUN/lid-audio ]; then
+        if [ "$ac" = 1 ] || ! /usr/share/acpid/lid-closed; then rm -f $RUN/lid-audio; quiet=0
+        elif /usr/local/bin/audio-playing; then quiet=0
+        else
+            quiet=$(( ${quiet:-0} + POLL ))
+            if [ $quiet -ge 60 ]; then
+                rm -f $RUN/lid-audio; quiet=0; log "lid closed, audio stopped for 60 s: suspend"; /usr/share/acpid/suspend
+            fi
+        fi
+    fi
+    [ $((tick % t30)) -eq 0 ] && { batlog_line; avg_power; refresh_check; audio_check; idle_check; }
+    # wake on the same wall-clock beat as the bar (multiples of POLL since boot) instead of drifting
+    # sleep to the next wall-clock multiple of POLL (the bar wakes on the minute too); sooner if the unplug delay ends first
+    read up _ < /proc/uptime; up=${up%.*}; now=$((up + woff)); nap=$(( POLL - now % POLL ))
+    if [ "$ac" = 0 ] && [ "$mode" != save ] && [ -n "$unplugged_since" ]; then
+        r=$(( unplugged_since + UNPLUG_DELAY - up + 1 )); [ $r -gt 0 ] && [ $r -lt $nap ] && nap=$r
+    fi
+    sleep $nap & wait $! 2>/dev/null; kill $! 2>/dev/null
+done

@@ -1,0 +1,19 @@
+--- a/gfx/wr/webrender/src/tile_cache/mod.rs
++++ b/gfx/wr/webrender/src/tile_cache/mod.rs
+@@ -2315,9 +2315,13 @@
+ 
+                 let mut promotion_result: Result<CompositorSurfaceKind, SurfacePromotionFailure> = Ok(CompositorSurfaceKind::Blit);
+                 if image_key.common.flags.contains(PrimitiveFlags::PREFER_COMPOSITOR_SURFACE) {
+-                    // Only consider promoting Images if all of our YuvImages have been
+-                    // processed (whether they were promoted or not).
+-                    if self.yuv_images_remaining > 0 {
++                    // YuvImages get priority for the limited compositor surfaces. Only make an
++                    // Image wait for them if promoting it would leave too few sub-slices for
++                    // the YuvImages still to come; otherwise Images that are drawn before the
++                    // video (e.g. canvases behind it) could never be promoted and would force
++                    // their picture tiles to be re-rasterized every time they change.
++                    if self.yuv_images_remaining > 0 &&
++                       sub_slice_index + self.yuv_images_remaining >= self.sub_slices.len() - 1 {
+                         promotion_result = Err(ImageWaitingOnYuvImage);
+                     } else {
+                         promotion_result = self.can_promote_to_surface(prim_clip_chain,

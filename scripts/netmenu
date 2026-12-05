@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""netmenu - Wi-Fi / Ethernet / phone tethering menu for the vxwm bar (rofi).
+Click the network part of the bar or press Super+Shift+N. Click a network to connect.
+Clicking the bar again while the menu is open closes it."""
+import os, re, subprocess, sys, time
+os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
+
+W = ["wpa_cli", "-i", "wlan0"]
+HELPER = ["doas", "/usr/local/bin/net-helper"]
+POS = ("window { location: north east; anchor: north east; x-offset: -6px; y-offset: 26px; width: 440px; }"
+       "listview { lines: 10; }")
+
+def run(cmd, inp=None):
+    try:
+        return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return ""
+
+def wpa(*a):
+    return run(W + list(a)).strip()
+
+def unescape(s):
+    """wpa_cli prints SSIDs with \\xNN, \\\\ and \\" escapes -> real text"""
+    out, i = bytearray(), 0
+    b = s.encode("utf-8", "surrogateescape")
+    while i < len(b):
+        if b[i:i+1] == b"\\" and i + 1 < len(b):
+            n = b[i+1:i+2]
+            if n == b"x" and i + 3 < len(b):
+                try:
+                    out.append(int(b[i+2:i+4], 16)); i += 4; continue
+                except ValueError:
+                    pass
+            if n in (b"\\", b'"'):
+                out += n; i += 2; continue
+        out.append(b[i]); i += 1
+    return out.decode("utf-8", "replace")
+
+def ip4(dev):
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", run(["ip", "-4", "addr", "show", "dev", dev]))
+    return m.group(1) if m else ""
+
+def carrier(dev):
+    try:
+        return open(f"/sys/class/net/{dev}/carrier").read().strip() == "1"
+    except OSError:
+        return False
+
+def current_ssid():
+    m = re.search(r"^\s*SSID: (.*)$", run(["iw", "dev", "wlan0", "link"]), re.M)
+    return unescape(m.group(1)) if m else None
+
+def wifi_running():
+    return run(["pidof", "wpa_supplicant"]).strip() != ""
+
+def tether_if():
+    for i in os.listdir("/sys/class/net"):
+        try:
+            if re.search(r"rndis|cdc_ncm|cdc_ether", os.readlink(f"/sys/class/net/{i}/device/driver")):
+                return i
+        except OSError:
+            pass
+    return None
+
+def saved():
+    nets = {}
+    for line in wpa("list_networks").splitlines()[1:]:
+        f = line.split("\t")
+        if len(f) >= 2:
+            nets[unescape(f[1])] = f[0]
+    return nets
+
+def scan():
+    wpa("scan")
+    best = {}
+    for attempt in range(4):
+        time.sleep(1.5)
+        best = {}
+        for line in wpa("scan_results").splitlines()[1:]:
+            f = line.split("\t")
+            if len(f) < 5 or not f[4]:
+                continue
+            ssid = unescape(f[4])
+            sig = int(f[2])
+            if ssid not in best or sig > best[ssid][0]:      # one entry per name (2.4 + 5 GHz merged)
+                best[ssid] = (sig, f[3])
+        if best:
+            break
+    return sorted(best.items(), key=lambda kv: -kv[1][0])
+
+def rofi(items, prompt, mesg=None, password=False):
+    cmd = ["rofi", "-dmenu", "-i", "-no-custom", "-format", "i", "-p", prompt, "-theme-str", POS]
+    if mesg:
+        cmd += ["-mesg", mesg]
+    if password:
+        cmd = ["rofi", "-dmenu", "-password", "-p", prompt, "-theme-str", POS + "listview { lines: 0; }"]
+        if mesg:
+            cmd += ["-mesg", mesg]
+        r = subprocess.run(cmd, input="", capture_output=True, text=True)
+        return r.stdout.rstrip("\n") if r.returncode == 0 else None
+    r = subprocess.run(cmd, input="\n".join(items), capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return int(r.stdout.strip())
+
+def note(text):
+    subprocess.run(["rofi", "-e", text, "-theme-str", POS])
+
+def bars(sig):
+    q = max(0, min(100, 2 * (sig + 100)))
+    return ("󰤨" if q > 75 else "󰤥" if q > 50 else "󰤢" if q > 25 else "󰤟"), q
+
+def wait_connected(ssid):
+    for _ in range(20):
+        if current_ssid() == ssid:
+            run(HELPER + ["dhcp", "wlan0"])
+            for _ in range(10):
+                if ip4("wlan0"):
+                    return True
+                time.sleep(1)
+            return True
+        time.sleep(1)
+    return False
+
+def connect(ssid, flags, known):
+    nid = known.get(ssid)
+    new = nid is None
+    if new:
+        nid = wpa("add_network").splitlines()[-1]
+        wpa("set_network", nid, "ssid", ssid.encode().hex())
+        if re.search(r"WPA|RSN|SAE|PSK", flags):
+            pw = rofi([], "Password", f"Wi-Fi password for {ssid}", password=True)
+            if not pw:
+                wpa("remove_network", nid); return
+            if wpa("set_network", nid, "psk", f'"{pw}"') != "OK":
+                wpa("remove_network", nid); note("That password is not valid (needs 8-63 characters)"); return
+        else:
+            wpa("set_network", nid, "key_mgmt", "NONE")
+    wpa("set_network", nid, "priority", str(len(known) + 10))
+    wpa("select_network", nid)
+    wpa("enable_network", "all")
+    if wait_connected(ssid):
+        wpa("save_config")
+        note(f"Connected to {ssid}   {ip4('wlan0')}")
+    else:
+        if new:
+            wpa("remove_network", nid)
+        wpa("enable_network", "all")
+        wpa("save_config")
+        note(f"Could not connect to {ssid}" + (" - wrong password?" if new else ""))
+
+def network_actions(ssid, known):
+    act = rofi(["󰖪  Disconnect", "󰆴  Forget this network"], ssid)
+    if act == 0:
+        wpa("disconnect")
+        note(f"Disconnected from {ssid}")
+    elif act == 1 and ssid in known:
+        wpa("remove_network", known[ssid]); wpa("save_config"); wpa("reassociate")
+        note(f"Forgot {ssid}")
+
+def main():
+    # second click on the bar closes the menu
+    if run(["pidof", "rofi"]).strip():
+        run(["pkill", "-x", "rofi"]); return
+    status = []
+    status.append(f"󰈀 Ethernet {ip4('eth0')}" if carrier("eth0") else "󰈂 Ethernet unplugged")
+    cur = current_ssid() if wifi_running() else None
+    ti = tether_if()
+    tip = ip4(ti) if ti else ""
+    if tip:
+        status.append(f"󰕓 USB tether {tip}")
+    items, acts = [], []
+    if wifi_running():
+        known = saved()
+        for ssid, (sig, flags) in scan():
+            icon, q = bars(sig)
+            lock = " 󰌾" if re.search(r"WPA|RSN|SAE|WEP", flags) else ""
+            mark = "   ✓" if ssid == cur else ("   saved" if ssid in known else "")
+            items.append(f"{icon}  {ssid}{lock}{mark}")
+            acts.append(("net", ssid, flags))
+        if not acts:
+            items.append("󰤮  No Wi-Fi networks found - click to scan again"); acts.append(("rescan",))
+        items.append("󰖪  Turn Wi-Fi off"); acts.append(("wifi-off",))
+    else:
+        known = {}
+        items.append("󰖩  Turn Wi-Fi on"); acts.append(("wifi-on",))
+    items.append("󰕓  Phone USB tethering: " + ("turn off" if tip else "turn on")); acts.append(("untether",) if tip else ("tether",))
+    head = "   ".join(status) + (f"   󰖩 {ip4('wlan0')}" if cur else "")
+    pick = rofi(items, "Wi-Fi", head)
+    if pick is None:
+        return
+    a = acts[pick]
+    if a[0] == "net":
+        if a[1] == cur:
+            network_actions(a[1], known)
+        else:
+            connect(a[1], a[2], known)
+    elif a[0] == "rescan":
+        main()
+    elif a[0] == "wifi-off":
+        run(HELPER + ["wifi-off"]); note("Wi-Fi is off")
+    elif a[0] == "wifi-on":
+        run(HELPER + ["wifi-on"]); time.sleep(3); main()
+    elif a[0] == "tether":
+        r = run(HELPER + ["tether"]).strip()
+        if r.startswith("no "):
+            note("No phone found. Plug the phone in by USB and turn on USB tethering on it.")
+        else:
+            time.sleep(4); note(f"USB tethering on   {ip4(r)}")
+    elif a[0] == "untether":
+        run(HELPER + ["untether"]); note("USB tethering off")
+
+if __name__ == "__main__":
+    main()

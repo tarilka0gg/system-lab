@@ -1,0 +1,11 @@
+#!/bin/sh
+# batstat [minutes]  - average whole-laptop draw while on battery over the last N minutes (default 10)
+# uses the 10-second log written by /root/pwrlog.sh (/root/power-baseline.csv), plus live battery info
+N=${1:-10}; L=/root/power-baseline.csv
+[ -r $L ] || { echo "no log readable ($L) - run with doas"; exit 1; }
+now=$(date +%s)
+tail -n $((N*6)) $L | awk -F, -v n="$N" '$2==0 && $5>0 {s+=$5; c++} END{ if(c){a=s/c; printf "on battery, last %d min: %d samples, average %.2f W\n", n, c, a} else print "no on-battery samples in the last " n " min (plugged in?)"}'
+e=0; f=0
+for b in /sys/class/power_supply/BAT*; do e=$((e+$(cat $b/energy_now))); f=$((f+$(cat $b/energy_full))); done
+awk -v e=$e -v f=$f 'BEGIN{printf "charge now: %.1f Wh of %.1f Wh (%.0f%%)\n", e/1e6, f/1e6, 100*e/f}'
+tail -n $((N*6)) $L | awk -F, -v e=$e '$2==0 && $5>0 {s+=$5; c++} END{ if(c){a=s/c; printf "at that rate: %.1f h left (%.1f h from full)\n", e/1e6/a, 0}}' | sed 's/ (0.0 h from full)//'

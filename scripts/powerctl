@@ -1,0 +1,13 @@
+#!/bin/sh
+# powerctl status | auto | save | normal   (save/normal = manual override until "auto")
+R=/run/powerd
+case "$1" in
+  save|normal) echo "$1" | doas tee $R/override >/dev/null; sleep 6 ;;
+  auto) doas rm -f $R/override; sleep 6 ;;
+  status|"") ;;
+  *) echo "usage: powerctl [status|auto|save|normal]"; exit 1 ;;
+esac
+echo "mode:   $(cat $R/mode 2>/dev/null || echo 'powerd not running')"
+echo "why:    $(cat $R/reason 2>/dev/null)"
+echo "epp:    $(cat /sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference)"
+echo "limits: PL1 $(( $(cat /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw) / 1000000 )) W, PL2 $(( $(cat /sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw) / 1000000 )) W"

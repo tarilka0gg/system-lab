@@ -1,0 +1,6 @@
+#!/bin/sh
+# gallery [DIR] - fast image gallery (qimgv): folder view with multi-threaded thumbnails, preloading viewer.
+# Previous versions: gallery.geeqie (folder tree), gallery.nsxiv (thumbnail grid)
+d=${1:-$HOME/Media/Pictures/Prno}
+[ -d "$d" ] || d=$HOME
+exec /usr/local/bin/qimgv "$d"

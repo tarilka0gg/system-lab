@@ -1,0 +1,6 @@
+UUID=70b51756-77b7-4b73-8be5-d75aecfef6d6	/	ext4	rw,noatime,commit=60	0 1
+UUID=3710-B2A3	/boot/efi	vfat	rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=utf8,shortname=mixed,errors=remount-ro	0 2
+UUID=bfd89b65-5824-4668-9eb6-d1cf3c22245a	none	swap	defaults	0 0
+/dev/cdrom	/media/cdrom	iso9660	noauto,ro 0 0
+/dev/usbdisk	/media/usb	vfat	noauto	0 0
+tmpfs	/tmp	tmpfs	nosuid,nodev	0	0

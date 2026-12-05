@@ -1,0 +1,86 @@
+--- a/gfx/layers/ipc/CompositorVsyncScheduler.h
++++ b/gfx/layers/ipc/CompositorVsyncScheduler.h
+@@ -7,6 +7,7 @@
+ 
+ #include <stdint.h>  // for uint64_t
+ 
++#include "mozilla/Atomics.h"
+ #include "mozilla/Monitor.h"    // for Monitor
+ #include "mozilla/RefPtr.h"     // for RefPtr
+ #include "mozilla/TimeStamp.h"  // for TimeStamp
+@@ -164,6 +165,12 @@
+   wr::RenderReasons mRendersDelayedByVsyncReasons;
+   TimeStamp mCompositeRequestedAt;
+   int32_t mVsyncNotificationsSkipped;
++  // Mirrors (bool)mCompositeRequestedAt for the vsync thread, so that vsyncs with
++  // nothing to composite don't wake the compositor thread (e.g. a 24 fps video
++  // on a 60 Hz screen used to wake it 60 times a second).
++  Atomic<bool, Relaxed> mCompositeWanted{false};
++  Atomic<int32_t, Relaxed> mIdleVsyncs{0};
++  Atomic<bool, Relaxed> mIdleVsyncLimitReached{false};
+   widget::CompositorWidget* mWidget;
+   RefPtr<CompositorVsyncScheduler::Observer> mVsyncObserver;
+ 
+--- a/gfx/layers/ipc/CompositorVsyncScheduler.cpp
++++ b/gfx/layers/ipc/CompositorVsyncScheduler.cpp
+@@ -15,6 +15,7 @@
+ #endif
+ #include "mozilla/AutoRestore.h"  // for AutoRestore
+ #include "mozilla/DebugOnly.h"    // for DebugOnly
++#include "mozilla/StaticPrefs_dom.h"
+ #include "mozilla/StaticPrefs_gfx.h"
+ #include "mozilla/StaticPrefs_layers.h"
+ #include "mozilla/VsyncDispatcher.h"
+@@ -105,6 +106,7 @@
+   mVsyncObserver = nullptr;
+ 
+   mCompositeRequestedAt = TimeStamp();
++  mCompositeWanted = false;
+   CancelCurrentCompositeTask();
+   CancelCurrentVRTask();
+ }
+@@ -154,6 +156,8 @@
+     if (!mCompositeRequestedAt) {
+       mCompositeRequestedAt = TimeStamp::Now();
+     }
++    mCompositeWanted = true;
++    mIdleVsyncs = 0;
+     if (!mIsObservingVsync && mCompositeRequestedAt) {
+       ObserveVsync();
+       // Starting to observe vsync is an async operation that goes
+@@ -197,6 +201,17 @@
+     PostCompositeTask(aVsync, wr::RenderReasons::VSYNC);
+   }
+ #else
++  if (!mAsapScheduling && !mCompositeWanted && !StaticPrefs::dom_vr_enabled()) {
++    // Nothing to composite and no VR: don't wake the compositor thread for this
++    // vsync. Once idle for unobserve-count vsyncs, run Composite() once so that
++    // it stops observing vsync, as before.
++    if (++mIdleVsyncs <=
++        StaticPrefs::gfx_vsync_compositor_unobserve_count_AtStartup()) {
++      return;
++    }
++    mIdleVsyncs = 0;
++    mIdleVsyncLimitReached = true;
++  }
+   PostCompositeTask(aVsync, wr::RenderReasons::VSYNC);
+ #endif  // defined(MOZ_WIDGET_ANDROID)
+ 
+@@ -264,6 +279,7 @@
+ 
+   if (mCompositeRequestedAt || mAsapScheduling) {
+     mCompositeRequestedAt = TimeStamp();
++    mCompositeWanted = false;
+     mLastComposeTime = SampleTime::FromVsync(aVsyncEvent.mTime);
+ 
+     // Tell the owner to do a composite
+@@ -276,7 +292,8 @@
+     mozilla::glean::gfx::composite_frame_roundtrip_time.AccumulateRawDuration(
+         compositeFrameTotal);
+   } else if (mVsyncNotificationsSkipped++ >
+-             StaticPrefs::gfx_vsync_compositor_unobserve_count_AtStartup()) {
++                 StaticPrefs::gfx_vsync_compositor_unobserve_count_AtStartup() ||
++             mIdleVsyncLimitReached.exchange(false)) {
+     UnobserveVsync();
+   }
+ }

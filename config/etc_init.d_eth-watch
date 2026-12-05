@@ -1,0 +1,5 @@
+#!/sbin/openrc-run
+description="Move traffic to Wi-Fi when the Ethernet cable is unplugged"
+supervisor=supervise-daemon
+command=/usr/local/sbin/eth-watch
+depend() { need networking; }

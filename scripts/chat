@@ -1,0 +1,10 @@
+#!/bin/sh
+# chat - nchat (Telegram + WhatsApp) in an xterm with sixel graphics, so pictures can be shown inside the window
+# (st has no graphics protocol). Colours and font match st.
+P="#271b10 #b0705a #9a9a6a #d8b070 #8a8f9a #a98a8f #8fa39a #c8b699 #75695f #c98a72 #b3b383 #ead6b5 #a3a8b3 #c2a3a8 #a8bcb3 #ead6b5"
+set --; i=0; for c in $P; do set -- "$@" -xrm "XTerm*color$i: $c"; i=$((i+1)); done
+exec xterm -class chat -title chat -ti vt340 -u8 \
+  -fa "JetBrainsMono Nerd Font" -fs 11 -bg "#271b10" -fg "#d1bea1" -cr "#ead6b5" -bc +sb -b 6 -geometry 110x34 \
+  -xrm "XTerm*decGraphicsID: vt340" -xrm "XTerm*numColorRegisters: 1024" -xrm "XTerm*sixelScrolling: true" \
+  -xrm "XTerm*maxGraphicSize: 1920x1080" -xrm "XTerm*metaSendsEscape: true" -xrm "XTerm*eightBitInput: false" \
+  -xrm "XTerm*selectToClipboard: true" "$@" -e /usr/local/bin/nchat

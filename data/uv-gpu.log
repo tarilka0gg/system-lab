@@ -1,0 +1,27 @@
+23:25:16 START gpu=0 (cpu core/cache=-85)
+23:25:16   mailbox: core -85.0  gpu 0.0  cache -85.0 mV
+23:28:16   vkmark=PASS score=5453
+23:30:16   gears=PASS gfx=7.99W gt=1100MHz
+23:33:16   idle 180s ok
+23:33:16 VERDICT gpu=0: PASS
+23:33:16 START gpu=-40 (cpu core/cache=-85)
+23:33:17   mailbox: core -85.0  gpu -40.0  cache -85.0 mV
+23:36:17   vkmark=PASS score=5454
+23:38:17   gears=PASS gfx=8.00W gt=1100MHz
+23:41:17   idle 180s ok
+23:41:17 VERDICT gpu=-40: PASS
+23:41:17 START gpu=-60 (cpu core/cache=-85)
+23:41:17   mailbox: core -85.0  gpu -59.6  cache -85.0 mV
+23:44:17   vkmark=PASS score=5701
+23:46:17   gears=PASS gfx=8.04W gt=1050MHz
+23:49:17   idle 180s ok
+23:49:17 VERDICT gpu=-60: PASS
+23:49:17 START gpu=-80 (cpu core/cache=-85)
+23:49:17   mailbox: core -85.0  gpu -80.1  cache -85.0 mV
+23:52:17   vkmark=PASS score=5422
+23:54:17   gears=PASS gfx=7.99W gt=1100MHz
+23:57:17   idle 180s ok
+23:57:17 VERDICT gpu=-80: PASS
+23:57:17 START gpu=-100 (cpu core/cache=-85)
+23:57:17   mailbox: core -85.0  gpu -99.6  cache -85.0 mV
+23:57:33 STOPPED by operator after gpu=-80 PASS: gfx power flat 0..-80, offset appears ignored

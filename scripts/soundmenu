@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""soundmenu - volume / mute / output / mic (PipeWire via wpctl). Right-click the bar, or from the control menu."""
+import os, re, subprocess
+os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
+POS = ("window { location: north east; anchor: north east; x-offset: -6px; y-offset: 26px; width: 440px; } listview { lines: 12; }")
+def run(c):
+    try: return subprocess.run(c, capture_output=True, text=True, timeout=10).stdout
+    except Exception: return ""
+def vol(node="@DEFAULT_AUDIO_SINK@"):
+    o = run(["wpctl", "get-volume", node]); m = re.search(r"([\d.]+)", o)
+    return (round(float(m.group(1)) * 100) if m else None), ("MUTED" in o)
+def nodes(kind):  # Sinks / Sources from `wpctl status` (Audio section)
+    out, sect, audio = [], None, False
+    for l in run(["wpctl", "status"]).splitlines():
+        s = l.strip(" │├└─*")
+        if l.startswith("Audio"): audio = True; continue
+        if l.startswith("Video") or l.startswith("Settings"): audio = False
+        if not audio: continue
+        if re.match(r"^\W*(Sinks|Sources|Devices|Filters|Streams):", l): sect = re.sub(r"\W", "", l.split(":")[0]); continue
+        m = re.match(r"^\s*[│ ]*\s*(\*)?\s*(\d+)\.\s+(.+?)(\s+\[vol:.*\])?$", l)
+        if m and sect == kind: out.append((m.group(2), m.group(3).strip(), bool(m.group(1))))
+    return out
+def rofi(items, prompt, mesg=None):
+    c = ["rofi", "-dmenu", "-i", "-no-custom", "-format", "i", "-p", prompt, "-theme-str", POS] + (["-mesg", mesg] if mesg else [])
+    r = subprocess.run(c, input="\n".join(items), capture_output=True, text=True)
+    return int(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+def main():
+    if run(["pidof", "rofi"]).strip(): run(["pkill", "-x", "rofi"]); return
+    v, muted = vol(); mv, mmuted = vol("@DEFAULT_AUDIO_SOURCE@")
+    if v is None:
+        subprocess.run(["rofi", "-e", "Sound server (PipeWire) is not running in this session", "-theme-str", POS]); return
+    items, acts = [], []
+    items.append(f"{'󰝟' if muted else '󰕾'}  Volume {v}%{'  (muted)' if muted else ''} — click to {'unmute' if muted else 'mute'}"); acts.append(("mute",))
+    for step in (100, 75, 50, 30, 15):
+        items.append(f"    set {step}%"); acts.append(("set", step))
+    for nid, name, cur in nodes("Sinks"):
+        items.append(f"{'󰓃' if not cur else '✓'}  Output: {name}"); acts.append(("sink", nid))
+    if mv is not None:
+        items.append(f"{'󰍭' if mmuted else '󰍬'}  Microphone {mv}% — click to {'unmute' if mmuted else 'mute'}"); acts.append(("micmute",))
+    pick = rofi(items, "Sound", "scroll on the bar = volume")
+    if pick is None: return
+    a = acts[pick]
+    if a[0] == "mute": run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+    elif a[0] == "set": run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"]); run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{a[1]}%"])
+    elif a[0] == "sink": run(["wpctl", "set-default", a[1]])
+    elif a[0] == "micmute": run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+    run(["pkill", "-USR1", "-f", "vxwm-status"])
+if __name__ == "__main__": main()
