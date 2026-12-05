@@ -1,0 +1,54 @@
+--- a/third_party/rust/glean-core/src/lib.rs
++++ b/third_party/rust/glean-core/src/lib.rs
+@@ -201,9 +201,17 @@
+ 
+ /// Launches a new task on the global dispatch queue with a reference to the Glean singleton.
+ fn launch_with_glean(callback: impl FnOnce(&Glean) + Send + 'static) {
++    // Metric recordings are dropped on the dispatcher thread anyway when upload is
++    // disabled; skip the queue hand-off and the thread wake-up entirely.
++    if !UPLOAD_ENABLED_HINT.load(Ordering::Relaxed) {
++        return;
++    }
+     dispatcher::launch(|| core::with_glean(callback));
+ }
+ 
++/// Mirror of `Glean::upload_enabled`, readable without the Glean lock.
++pub(crate) static UPLOAD_ENABLED_HINT: AtomicBool = AtomicBool::new(true);
++
+ /// Launches a new task on the global dispatch queue with a mutable reference to the
+ /// Glean singleton.
+ fn launch_with_glean_mut(callback: impl FnOnce(&mut Glean) + Send + 'static) {
+--- a/third_party/rust/glean-core/src/core/mod.rs
++++ b/third_party/rust/glean-core/src/core/mod.rs
+@@ -244,6 +244,7 @@
+         }
+ 
+         let start_time = local_now_with_offset();
++        crate::UPLOAD_ENABLED_HINT.store(cfg.upload_enabled, std::sync::atomic::Ordering::Relaxed);
+         let mut this = Self {
+             upload_enabled: cfg.upload_enabled,
+             // In the subprocess, we want to avoid accessing the database entirely.
+@@ -561,6 +562,7 @@
+                         // Temporarily enable uploading so we can submit a
+                         // deletion request ping.
+                         glean.upload_enabled = true;
++                        crate::UPLOAD_ENABLED_HINT.store(true, std::sync::atomic::Ordering::Relaxed);
+                         glean.on_upload_disabled(true);
+                     }
+                 }
+@@ -922,6 +924,7 @@
+     /// recreated.
+     fn on_upload_enabled(&mut self) {
+         self.upload_enabled = true;
++        crate::UPLOAD_ENABLED_HINT.store(true, std::sync::atomic::Ordering::Relaxed);
+         self.initialize_core_metrics();
+         self.initialize_database_metrics();
+     }
+@@ -950,6 +953,7 @@
+         }
+         self.clear_metrics();
+         self.upload_enabled = false;
++        crate::UPLOAD_ENABLED_HINT.store(false, std::sync::atomic::Ordering::Relaxed);
+     }
+ 
+     /// Clear any pending metrics when telemetry is disabled.

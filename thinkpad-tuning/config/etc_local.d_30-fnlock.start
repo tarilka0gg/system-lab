@@ -1,0 +1,3 @@
+#!/bin/sh
+# software Fn Lock: F11 scancode remap + no kernel brightness stepping (keyd does the rest)
+/usr/local/bin/fnlock init

@@ -1,0 +1,215 @@
+--- a/widget/gtk/BufferSurface.h
++++ b/widget/gtk/BufferSurface.h
+@@ -251,6 +251,9 @@
+ 
+   // Set when underlying surface memory was changed.
+   bool mTextureIsDirty = false;
++  // mTexture/mEGLImage are owned by a texture cache (DMABufSurfaceYUV), not by
++  // this surface: ReleaseTextures() only drops the references.
++  bool mTexturesBorrowed = false;
+ 
+   mozilla::gfx::ColorRange mColorRange = mozilla::gfx::ColorRange::FULL;
+   mozilla::gfx::YUVColorSpace mColorSpace =
+--- a/widget/gtk/BufferSurface.cpp
++++ b/widget/gtk/BufferSurface.cpp
+@@ -85,6 +85,14 @@
+ void BufferSurface::ReleaseTextures() {
+   LOGDMABUF("BufferSurface::ReleaseTextures() UID %d", mUID);
+ 
++  if (mTexturesBorrowed) {
++    std::fill(std::begin(mTexture), std::end(mTexture), 0);
++    std::fill(std::begin(mEGLImage), std::end(mEGLImage), nullptr);
++    mTexturesBorrowed = false;
++    mGL = nullptr;
++    return;
++  }
++
+   if (!HoldsTexture()) {
+     return;
+   }
+--- a/widget/gtk/DMABufSurface.h
++++ b/widget/gtk/DMABufSurface.h
+@@ -342,6 +342,9 @@
+                                 int aPlane = 0);
+ 
+   void ReleaseSurface() override;
++  // Reuses EGLImages/textures of recycled decoder buffers (same PID/UID) across
++  // frames instead of importing every frame again.
++  bool CreateTextures(mozilla::gl::GLContext* aGLContext) override;
+ 
+   DMABufSurfaceYUV();
+ 
+@@ -394,6 +397,8 @@
+   // DRM (fourcc) formats for each plane.
+   int32_t mDrmFormats[BUFFER_SURFACE_PLANES];
+   uint64_t mBufferModifiers[BUFFER_SURFACE_PLANES];
++  // Plane texture samples the dmabuf directly (EGLImage), no copy.
++  bool mPlaneZeroCopy[BUFFER_SURFACE_PLANES] = {};
+ };
+ 
+ #endif
+--- a/widget/gtk/DMABufSurface.cpp
++++ b/widget/gtk/DMABufSurface.cpp
+@@ -53,6 +53,9 @@
+ #include "ImageContainer.h"
+ #include "ScopedGLHelpers.h"
+ #include "mozilla/ScopeExit.h"
++#include "mozilla/StaticMutex.h"
++#include "mozilla/TimeStamp.h"
++#include <vector>
+ #include "mozilla/gfx/2D.h"
+ #include "mozilla/gfx/FileHandleWrapper.h"
+ #include "mozilla/gfx/gfxVars.h"
+@@ -2073,6 +2076,144 @@
+   return true;
+ }
+ 
++// Decoders (VA-API) recycle a small pool of dmabufs and send every decoded
++// frame as a new surface with the same PID/UID. Importing them again for every
++// frame (EGLImage per plane + texture, then destroying them) costs CPU on the
++// render thread and in the driver 24-60 times a second. Zero-copy imports
++// alias the dmabuf memory, so the same EGLImage/texture shows the new frame;
++// keep them in a small cache keyed by the buffer identity.
++namespace {
++struct YUVTextureCacheEntry {
++  uint32_t mPID = 0;
++  uint32_t mUID = 0;
++  RefPtr<GLContext> mGL;
++  int mPlanes = 0;
++  int32_t mFourcc = 0;
++  int mWidth[BUFFER_SURFACE_PLANES] = {};
++  int mHeight[BUFFER_SURFACE_PLANES] = {};
++  int32_t mFormat[BUFFER_SURFACE_PLANES] = {};
++  uint64_t mModifier[BUFFER_SURFACE_PLANES] = {};
++  int32_t mStride[BUFFER_SURFACE_PLANES] = {};
++  int32_t mOffset[BUFFER_SURFACE_PLANES] = {};
++  EGLImageKHR mImage[BUFFER_SURFACE_PLANES] = {};
++  GLuint mTexture[BUFFER_SURFACE_PLANES] = {};
++  TimeStamp mLastUse;
++};
++StaticMutex sYUVTextureCacheMutex;
++std::vector<YUVTextureCacheEntry>* sYUVTextureCache = nullptr;
++constexpr size_t kYUVTextureCacheMax = 32;
++constexpr double kYUVTextureCacheIdleSeconds = 3.0;
++
++void DestroyYUVTextureCacheEntry(YUVTextureCacheEntry& aEntry) {
++  if (!aEntry.mGL || !aEntry.mGL->MakeCurrent()) {
++    return;  // Context is gone, the driver dropped the objects with it.
++  }
++  aEntry.mGL->fDeleteTextures(aEntry.mPlanes, aEntry.mTexture);
++  const auto& egl = gl::GLContextEGL::Cast(aEntry.mGL)->mEgl;
++  for (int i = 0; i < aEntry.mPlanes; i++) {
++    if (aEntry.mImage[i]) {
++      egl->fDestroyImage(aEntry.mImage[i]);
++    }
++  }
++}
++}  // namespace
++
++bool DMABufSurfaceYUV::CreateTextures(GLContext* aGLContext) {
++  const int planes = GetTextureCount();
++  if (!aGLContext || !mPID || !mUID || mTexture[0] || planes <= 0 ||
++      planes > BUFFER_SURFACE_PLANES) {
++    return BufferSurface::CreateTextures(aGLContext);
++  }
++
++  StaticMutexAutoLock lock(sYUVTextureCacheMutex);
++  if (!sYUVTextureCache) {
++    sYUVTextureCache = new std::vector<YUVTextureCacheEntry>();
++  }
++  auto& cache = *sYUVTextureCache;
++  const TimeStamp now = TimeStamp::Now();
++  for (size_t i = 0; i < cache.size();) {
++    if ((now - cache[i].mLastUse).ToSeconds() > kYUVTextureCacheIdleSeconds) {
++      DestroyYUVTextureCacheEntry(cache[i]);
++      cache.erase(cache.begin() + i);
++    } else {
++      i++;
++    }
++  }
++
++  auto matches = [&](const YUVTextureCacheEntry& e) {
++    if (e.mPID != mPID || e.mUID != mUID || e.mGL != aGLContext ||
++        e.mPlanes != planes || e.mFourcc != mFOURCCFormat) {
++      return false;
++    }
++    for (int i = 0; i < planes; i++) {
++      if (e.mWidth[i] != mWidthAligned[i] || e.mHeight[i] != mHeightAligned[i] ||
++          e.mFormat[i] != mDrmFormats[i] ||
++          e.mModifier[i] != mBufferModifiers[i] || e.mStride[i] != mStrides[i] ||
++          e.mOffset[i] != mOffsets[i]) {
++        return false;
++      }
++    }
++    return true;
++  };
++  for (auto& e : cache) {
++    if (matches(e)) {
++      e.mLastUse = now;
++      for (int i = 0; i < planes; i++) {
++        mTexture[i] = e.mTexture[i];
++        mEGLImage[i] = e.mImage[i];
++      }
++      mGL = aGLContext;
++      mTexturesBorrowed = true;
++      mTextureIsDirty = false;
++      return true;
++    }
++  }
++
++  // Miss: import as usual. CreateTexture() may rewrite mDrmFormats (RG/GR
++  // swap), so remember the descriptor formats the cache is keyed on.
++  int32_t descFormats[BUFFER_SURFACE_PLANES];
++  std::copy(std::begin(mDrmFormats), std::end(mDrmFormats),
++            std::begin(descFormats));
++  if (!BufferSurface::CreateTextures(aGLContext)) {
++    return false;
++  }
++  for (int i = 0; i < planes; i++) {
++    if (!mPlaneZeroCopy[i] || !mEGLImage[i] || !mTexture[i]) {
++      return true;  // Copied texture: a snapshot, keep it private.
++    }
++  }
++  if (cache.size() >= kYUVTextureCacheMax) {
++    size_t oldest = 0;
++    for (size_t i = 1; i < cache.size(); i++) {
++      if (cache[i].mLastUse < cache[oldest].mLastUse) {
++        oldest = i;
++      }
++    }
++    DestroyYUVTextureCacheEntry(cache[oldest]);
++    cache.erase(cache.begin() + oldest);
++  }
++  YUVTextureCacheEntry e;
++  e.mPID = mPID;
++  e.mUID = mUID;
++  e.mGL = aGLContext;
++  e.mPlanes = planes;
++  e.mFourcc = mFOURCCFormat;
++  for (int i = 0; i < planes; i++) {
++    e.mWidth[i] = mWidthAligned[i];
++    e.mHeight[i] = mHeightAligned[i];
++    e.mFormat[i] = descFormats[i];
++    e.mModifier[i] = mBufferModifiers[i];
++    e.mStride[i] = mStrides[i];
++    e.mOffset[i] = mOffsets[i];
++    e.mImage[i] = mEGLImage[i];
++    e.mTexture[i] = mTexture[i];
++  }
++  e.mLastUse = now;
++  cache.push_back(std::move(e));
++  mTexturesBorrowed = true;
++  return true;
++}
++
+ bool DMABufSurfaceYUV::CreateTexture(GLContext* aGLContext, int aPlane) {
+   if (mTexture[aPlane]) {
+     MOZ_DIAGNOSTIC_ASSERT(aGLContext);
+@@ -2189,6 +2330,7 @@
+   if (glErr == 0) {
+     LOGDMABUF("  Plane %d: zero-copy EGLImageTargetTexture2D succeeded",
+               aPlane);
++    mPlaneZeroCopy[aPlane] = true;
+     releaseTextures.release();
+     return true;
+   }

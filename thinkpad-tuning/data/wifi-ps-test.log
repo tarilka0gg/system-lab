@@ -1,0 +1,3 @@
+08:14:46 before: scheme=2 ping=ok
+08:14:58 after reload with modprobe.d scheme: scheme=3 power_save=Y ok=1
+08:14:58 DONE

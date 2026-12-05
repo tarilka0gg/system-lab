@@ -1,0 +1,1 @@
+WPACLI_OPTS="-G 300 -a /etc/wpa_supplicant/wpa_cli.sh"

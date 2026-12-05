@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""waitrelease - wait (max 1 s) until no mouse button is held, via XQueryPointer.
+Menus accept a choice on button *press*; if the next rofi opened before the release,
+the release landed outside it and rofi closed at once (it took holding the button to use it)."""
+import ctypes, time
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]; x.XDefaultRootWindow.restype = ctypes.c_ulong
+d = x.XOpenDisplay(None)
+if d:
+    root = x.XDefaultRootWindow(d)
+    w = ctypes.c_ulong(); i = ctypes.c_int(); m = ctypes.c_uint()
+    x.XQueryPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.POINTER(ctypes.c_ulong)] * 2 + [ctypes.POINTER(ctypes.c_int)] * 4 + [ctypes.POINTER(ctypes.c_uint)]
+    end = time.monotonic() + 1.0
+    while time.monotonic() < end:
+        x.XQueryPointer(d, root, ctypes.byref(w), ctypes.byref(w), ctypes.byref(i), ctypes.byref(i), ctypes.byref(i), ctypes.byref(i), ctypes.byref(m))
+        if not m.value & (0x100 | 0x200 | 0x400):   # Button1/2/3 masks
+            break
+        time.sleep(0.015)
+    x.XCloseDisplay(ctypes.c_void_p(d))

@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""btmenu - Bluetooth: power, scan, pair/connect/disconnect (bluetoothctl)."""
+import os, re, subprocess
+os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
+POS = ("window { location: north east; anchor: north east; x-offset: -6px; y-offset: 26px; width: 460px; } listview { lines: 12; }")
+def run(c, t=15):
+    try: return subprocess.run(c, capture_output=True, text=True, timeout=t).stdout
+    except Exception: return ""
+def bt(*a, t=15): return run(["bluetoothctl", *a], t)
+def note(s): subprocess.run(["rofi", "-e", s, "-theme-str", POS])
+def rofi(items, prompt, mesg=None):
+    c = ["rofi", "-dmenu", "-i", "-no-custom", "-format", "i", "-p", prompt, "-theme-str", POS] + (["-mesg", mesg] if mesg else [])
+    r = subprocess.run(c, input="\n".join(items), capture_output=True, text=True)
+    return int(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+def devices():
+    out = []
+    for l in bt("devices").splitlines():
+        m = re.match(r"Device ([0-9A-F:]{17}) (.+)", l)
+        if not m: continue
+        info = bt("info", m.group(1))
+        out.append((m.group(1), m.group(2), "Paired: yes" in info, "Connected: yes" in info))
+    return out
+def main():
+    if run(["pidof", "rofi"]).strip(): run(["pkill", "-x", "rofi"]); return
+    show = bt("show")
+    if not show.strip(): note("No Bluetooth adapter / bluetooth service not running"); return
+    on = "Powered: yes" in show
+    items, acts = [f"{'󰂯' if on else '󰂲'}  Bluetooth is {'on' if on else 'off'} — click to turn {'off' if on else 'on'}"], [("power",)]
+    if on:
+        devs = devices()
+        for mac, name, paired, conn in sorted(devs, key=lambda d: (not d[3], not d[2], d[1])):
+            items.append(f"{'󰂱' if conn else ('󰂯' if paired else '󰂳')}  {name}{'   ✓ connected' if conn else ('   paired' if paired else '')}"); acts.append(("dev", mac, name, paired, conn))
+        items.append("󰑓  Scan for new devices (8 s)"); acts.append(("scan",))
+    pick = rofi(items, "Bluetooth", "put headphones in pairing mode before scanning")
+    if pick is None: return
+    a = acts[pick]
+    if a[0] == "power":
+        if not on: run(["rfkill", "unblock", "bluetooth"])
+        bt("power", "off" if on else "on"); return main()
+    if a[0] == "scan":
+        bt("--timeout", "8", "scan", "on", t=12); return main()
+    mac, name, paired, conn = a[1:]
+    opts = (["󰂲  Disconnect"] if conn else ["󰂱  Connect"]) + (["󰆴  Forget"] if paired else ["󰂯  Pair and connect"])
+    o = rofi(opts, name)
+    if o is None: return
+    choice = opts[o]
+    if "Disconnect" in choice: bt("disconnect", mac)
+    elif "Connect" in choice and "Pair" not in choice: r = bt("connect", mac, t=20); note(f"{name}: {'connected' if 'successful' in r else 'could not connect'}")
+    elif "Pair" in choice:
+        bt("pair", mac, t=25); bt("trust", mac); r = bt("connect", mac, t=20)
+        note(f"{name}: {'paired and connected' if 'successful' in r else 'pairing/connect failed - is it in pairing mode?'}")
+    elif "Forget" in choice: bt("remove", mac)
+    run(["pkill", "-USR1", "-f", "vxwm-status"])
+if __name__ == "__main__": main()

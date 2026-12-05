@@ -1,0 +1,5 @@
+#!/bin/sh
+# left-click on the bar: choose Network / Sound / Bluetooth (second click closes it)
+pidof rofi >/dev/null && { pkill -x rofi; exit 0; }
+c=$(printf '󰖩  Network\n󰕾  Sound\n󰂯  Bluetooth\n󰃞  Brightness\n' | rofi -dmenu -i -no-custom -p "Control" -theme-str 'window { location: north east; anchor: north east; x-offset: -6px; y-offset: 26px; width: 300px; } listview { lines: 4; }') || exit 0
+case "$c" in *Network*) exec netmenu ;; *Sound*) exec soundmenu ;; *Bluetooth*) exec btmenu ;; *Brightness*) exec bright menu ;; esac

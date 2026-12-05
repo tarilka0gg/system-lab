@@ -1,0 +1,8 @@
+#!/bin/sh
+# usbc on   - bring the USB-C/Thunderbolt port (and SD reader) back while on battery (until the charger is plugged in)
+# usbc off  - let powerd switch them off again on battery
+case "$1" in
+  on)  doas /bin/touch /run/powerd/extras-hold; echo 1 | doas /usr/bin/tee /sys/bus/pci/rescan >/dev/null; echo 2-3 | doas /usr/bin/tee /sys/bus/usb/drivers/usb/bind >/dev/null 2>&1; echo "USB-C port and SD reader on" ;;
+  off) doas /bin/rm -f /run/powerd/extras-hold; echo "powerd switches them off again within ~10 s (battery, nothing plugged in)" ;;
+  *) [ -e /sys/bus/pci/devices/0000:04:00.0 ] && echo "USB-C/Thunderbolt: on" || echo "USB-C/Thunderbolt: off (battery saving) - usbc on to use it" ;;
+esac

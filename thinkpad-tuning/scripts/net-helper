@@ -1,0 +1,23 @@
+#!/bin/sh
+# root helper for netmenu (run via doas, nopass). Only these actions are allowed.
+case "$2" in ''|*[!a-z0-9]*) [ "$1" = tether ] || [ "$1" = untether ] || [ "$1" = wifi-on ] || [ "$1" = wifi-off ] || { echo "bad iface"; exit 1; } ;; esac
+dhcp() {  # (re)start DHCP on $1
+    pf=/var/run/udhcpc.$1.pid
+    if [ -f $pf ] && kill -0 "$(cat $pf)" 2>/dev/null; then kill -USR2 "$(cat $pf)"; sleep 1; kill -USR1 "$(cat $pf)"
+    else udhcpc -b -i "$1" -p $pf >/dev/null 2>&1; fi
+}
+tether_if() { for i in /sys/class/net/*; do readlink "$i/device/driver" 2>/dev/null | grep -qE 'rndis|cdc_ncm|cdc_ether' && { echo "${i##*/}"; return; }; done; }
+case "$1" in
+  dhcp) dhcp "$2" ;;
+  tether)
+    modprobe -a rndis_host cdc_ether cdc_ncm 2>/dev/null; sleep 2
+    i=$(tether_if); [ -n "$i" ] || { echo "no phone found - plug it in by USB and turn on USB tethering"; exit 1; }
+    ip link set "$i" up; dhcp "$i"; echo "$i" ;;
+  untether)
+    i=$(tether_if); [ -n "$i" ] || exit 0
+    pf=/var/run/udhcpc.$i.pid; [ -f $pf ] && kill "$(cat $pf)" 2>/dev/null
+    ip link set "$i" down ;;
+  wifi-off) rc-service wpa_supplicant stop >/dev/null 2>&1; pf=/var/run/udhcpc.wlan0.pid; [ -f $pf ] && kill "$(cat $pf)" 2>/dev/null; ip link set wlan0 down ;;
+  wifi-on) ip link set wlan0 up; rc-service wpa_supplicant start >/dev/null 2>&1; sleep 3; dhcp wlan0 ;;
+  *) echo "usage: net-helper dhcp IF | tether | untether | wifi-on | wifi-off"; exit 1 ;;
+esac

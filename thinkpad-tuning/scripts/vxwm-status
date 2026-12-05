@@ -1,0 +1,76 @@
+#!/bin/sh
+# bar text: network + battery (both packs) + date. Light: sysfs read with shell built-ins.
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+# Refresh once a minute on the minute (USR1 = now). Click the network part for the menu.
+pf=/tmp/vxwm-status.$(id -u).pid
+[ -f "$pf" ] && read old < "$pf" && [ -n "$old" ] && [ "$old" != $$ ] && kill "$old" 2>/dev/null
+echo $$ > "$pf"
+P=/sys/class/power_supply
+# USR1 = refresh now (sent after volume/Bluetooth changes)
+# USR1 also marks the volume stale: wpctl (wakes pipewire+wireplumber) runs only then, or every 30th refresh
+vq=1; vc=0; last=""
+trap "vq=1" USR1
+while :; do
+    n=""; c=0
+    read c < /sys/class/net/eth0/carrier 2>/dev/null
+    [ "$c" = 1 ] && n="󰈀"
+    s=$(iw dev wlan0 link 2>/dev/null); s=${s#*SSID: }
+    case "$s" in Not\ connected*|"") n="$n 󰖪" ;;
+        *) s=${s%%
+*}; s=$(printf '%b' "$s"); s=${s%"${s##*[! ]}"}
+           [ ${#s} -gt 18 ] && s="${s%"${s#?????????????????}"}…"
+           n="$n 󰖩 $s" ;;
+    esac
+    for i in /sys/class/net/*/device/driver; do
+        case "$(readlink "$i" 2>/dev/null)" in *rndis*|*cdc_ncm*|*cdc_ether*) n="$n 󰕓";; esac
+    done
+    b=""; uw=0; ue=0
+    for d in $P/BAT*; do
+        read cap < $d/capacity 2>/dev/null || continue
+        read st < $d/status
+        case $st in Charging) i="󰂄";; Full) i="󰁹";; *) i="󰁾";; esac
+        b="$b $i ${d##*/}:$cap%"
+        read w < $d/power_now 2>/dev/null && uw=$((uw + w))
+        read e < $d/energy_now 2>/dev/null && ue=$((ue + e))
+    done
+    # powerd keeps the AC state in /run/powerd/ac (reading AC/online costs EC transactions); sysfs only without powerd
+    read ac < /run/powerd/ac 2>/dev/null || read ac < $P/AC/online 2>/dev/null
+    if [ "$ac" = 1 ]; then b="$b 󰚥"
+    elif [ "$uw" -gt 100000 ]; then
+        # on battery: whole-laptop draw and time left at this rate (µW, µWh from the gauges)
+        # powerd's 5-minute average draw (falls back to the instant value right after unplugging)
+        au=0; read au < /run/powerd/avg_uw 2>/dev/null; [ "${au:-0}" -gt 100000 ] && uw=$au
+        wt=$((uw / 100000)); hm=$((ue * 60 / uw))
+        b="$b 󱐋 $((wt / 10)).$((wt % 10))W ~$((hm / 60))h$(printf %02d $((hm % 60)))"
+    fi
+    # sound (PipeWire) and Bluetooth
+    vc=$((vc + 1))
+    if [ "$vq" = 1 ] || [ "$vc" -ge 30 ]; then v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null); vq=0; vc=0; fi
+    case "$v" in
+      *MUTED*) a="󰝟" ;;
+      Volume:*) p=${v#Volume: }; p=${p%% *}; p=${p#0.}; p=${p#0}; case "$v" in "Volume: 1."*) p=100;; esac; a="󰕾 ${p:-0}%" ;;
+      *) a="" ;;
+    esac
+    btc=""; if [ -e /sys/class/bluetooth/hci0 ]; then
+        # sysfs only (bluetoothctl woke dbus + bluetoothd on every refresh): an open link shows up as hci0:<handle>,
+        # powered = radio not blocked
+        bc=0; for l in /sys/class/bluetooth/hci0:*; do [ -e "$l" ] && bc=1; done
+        bp=0; for r in /sys/class/rfkill/rfkill*; do read rt_ < $r/type; read rn_ < $r/name; [ "$rt_$rn_" = bluetoothhci0 ] && read s_ < $r/soft && [ "$s_" = 0 ] && read h_ < $r/hard && [ "$h_" = 0 ] && bp=1; done
+        if [ "$bc" -gt 0 ]; then btc="󰂱"; elif [ "$bp" -gt 0 ]; then btc="󰂯"; fi
+    fi
+    read bc_ < /sys/class/backlight/intel_backlight/brightness; read bm_ < /sys/class/backlight/intel_backlight/max_brightness
+    br="󰃞 $(( (bc_ * 100 + bm_ / 2) / bm_ ))%"
+    n="$n${a:+ │ $a}${btc:+ $btc} │ $br"
+    # software Fn Lock (fnlock/keyd): keyboard icon while the top row gives F1-F12
+    fl=""; read fl < /run/fnlock 2>/dev/null; [ "$fl" = fkeys ] && n="$n │ 󰌌 F"
+    m=normal; read m < /run/powerd/mode 2>/dev/null
+    [ "$m" = save ] && b="$b 󰌪"
+    d=$(date '+%a %d %b %H:%M:%S'); sec=${d##*:}; sec=${sec#0}; d=${d%:*}
+    t=" $n │$b │ 󰥔 $d "
+    # redraw only on change (each xsetroot wakes Xorg + vxwm)
+    [ "$t" != "$last" ] && xsetroot -name "$t" && last=$t
+    # sleep to the next multiple of 10/30 s since boot: same beat as powerd, so the CPU wakes once for both
+    # once a minute, on the minute (clock never stale; powerd wakes on the same beat). Changes send USR1
+    sleep $(( 60 - sec )) & wait $! 2>/dev/null; kill $! 2>/dev/null
+done

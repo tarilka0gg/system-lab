@@ -1,0 +1,16 @@
+#!/bin/sh
+# eth-watch: bring eth0 fully down when the cable is unplugged (so Wi-Fi carries traffic), up again when plugged.
+last=""
+while :; do
+    c=$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)
+    if [ "$c" != "$last" ]; then
+        if [ "$c" = 1 ]; then
+            [ -n "$last" ] && { logger -t eth-watch "cable plugged: ifup eth0"; ifup -f eth0 >/dev/null 2>&1; }
+        else
+            logger -t eth-watch "cable unplugged: ifdown eth0"
+            ifdown -f eth0 >/dev/null 2>&1; ip addr flush dev eth0; ip link set eth0 up
+        fi
+        last=$c
+    fi
+    sleep 2
+done

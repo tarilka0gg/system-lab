@@ -1,0 +1,5 @@
+#!/sbin/openrc-run
+description="Battery/AC power profile manager (powersave on battery or idle AC)"
+supervisor=supervise-daemon
+command=/usr/local/sbin/powerd
+depend() { after modules localmount; }
