@@ -121,7 +121,7 @@ Machine is now booted with Limine (not GRUB), custom kernel, and Firefox 160 bui
 ### Hardware plan (bought / planned)
 
 - Panel Innolux **N140HCG-EQ1** (bought): 1500:1, 8-bit 100 % sRGB, DC dimming, panel logic 0.41 W vs 0.85 W for the stock LG LP140WF6-SPB7 → expected ≈ −0.44 W with the screen on. No PSR listed. Needs brackets (no screw tabs).
-- Internal battery 01AV421 (aftermarket, bought); external **72 Wh 61++** (FRU 01AV427 / 01AV492 — *not* 01AV424, which is the 24 Wh pack) planned. Current packs: 20.1 Wh (84 %) and 19.1 Wh (79 %).
+- Internal battery replaced 2026-12-06 (new pack, label 01AV421 / SB10K97578; gauge reports LGC 01AV420, 1 cycle). Rated 24 Wh, but holds **~26 Wh**: the first charge counted up to 26.6 Wh (111 %) before the gauge clamped it back to its factory full-charge value of 23.93 Wh at charge end, so "100 %" understates it until the gauge relearns. Charges at 24 W. External: 01AV424 24 Wh pack at 18.9 Wh (79 %). External **72 Wh 61++** (FRU 01AV427 / 01AV492 — *not* 01AV424) still planned. Runtime with both packs at the weekly average of 3.05 W: ~14 h.
 - NVMe instead of the 2.5" Kingston A400 + caddy: ≈ −0.15 W and ≈ −60 g. Smart-card filler removed (−8 g, laptop 1644 g).
 
 ### Still open
