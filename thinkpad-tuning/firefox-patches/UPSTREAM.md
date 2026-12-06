@@ -15,16 +15,25 @@ Mozilla account (bugzilla.mozilla.org; Phabricator logs in with it). Submission 
 
 ## Pieces, most upstreamable first
 
-### 1. mozjemalloc on musl (memory/build) — small, clear fix
+### 1. mozjemalloc on musl (memory/build) — small, clear fix — READY
 - **Component:** Core :: Memory Allocator
-- **Title:** mozjemalloc does not build on musl: noexcept mismatch in malloc_decls.h and glibc-only adaptive mutex
-- **Text:** On musl libc (e.g. Alpine) mozjemalloc fails to build: `malloc_decls.h` declares the allocator
-  functions `noexcept` unconditionally on Linux, which conflicts with musl's declarations, and `Mutex.h` uses
-  `PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP`, a glibc extension. Distributions therefore build with
-  `--disable-jemalloc`. The patch limits both to glibc (`__GLIBC__`, after including `<stdlib.h>`). Measured on
-  an i5-8350U playing 1080p video: madvise 68 → 6/s, munmap 172 → 2/s, page faults −77 %, IPIs to idle cores
-  −48 % compared with musl's allocator; resident memory unchanged.
-- **Source:** p12.py, p12b.py (≈12 changed lines).
+- **Title:** mozjemalloc does not build on musl: throw() mismatch in malloc_decls.h
+- **Patch:** `00-mozjemalloc-musl-nothrow.patch` (commit message included; 3 changed lines). Replace
+  `Bug NNNNNNN` with the bug number; `moz-phab submit` will suggest reviewers.
+- **Text:** On musl libc (e.g. Alpine), building with `--enable-jemalloc` fails in every file that includes
+  both `<stdlib.h>` and `memory/build/malloc_decls.h`: "exception specification in declaration does not match
+  previous declaration" (malloc_decls.h:54-61, free/memalign/posix_memalign/aligned_alloc/valloc/
+  malloc_usable_size). musl declares these without `throw()`, like Bionic and OS X, so distributions build
+  with `--disable-jemalloc`. The patch treats Linux without `__GLIBC__` like those platforms. Tested on
+  mozilla-central 3b9fb2f9da7a (2026-12-05), Alpine musl 1.2.6, clang 22: fails before, full build succeeds
+  after; MOZ_MEMORY=1, the firefox binary exports jemalloc's malloc/free, headless render works.
+  Measured on an i5-8350U playing 1080p video (Firefox 160 + this fix): madvise 68 → 6/s, munmap 172 → 2/s,
+  page faults −77 %, IPIs to idle cores −48 % compared with musl's allocator; resident memory unchanged.
+- **Not needed any more:** the glibc-only adaptive mutex part of p12 — current `Mutex_posix.cpp` already
+  guards it with `__GLIBC__`.
+- **Separate musl break (not ours):** libwebrtc `platform_thread_types.cc` "redefinition of 'prctl_mm_map'";
+  Alpine's `musl-no-linux-prctl.patch` fixes it (used locally only for the test build).
+- **Source:** p12.py, p12b.py (Firefox 160 version).
 
 ### 2. 24-bit window visual on a non-composited X11 screen — small
 - **Component:** Core :: Widget: Gtk
