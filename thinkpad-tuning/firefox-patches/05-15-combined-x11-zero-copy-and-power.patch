@@ -1,0 +1,1774 @@
+--- a/browser/components/tabbrowser/NewTabPagePreloading.sys.mjs
++++ b/browser/components/tabbrowser/NewTabPagePreloading.sys.mjs
+@@ -30,6 +30,10 @@
+     private: 0,
+   },
+ 
++  // Set once a new tab page has been requested in this session. Until then
++  // nothing is preloaded: many sessions never open one.
++  newTabRequested: false,
++
+   get enabled() {
+     return (
+       this.prefEnabled &&
+@@ -99,6 +103,7 @@
+     // there's no point.
+     if (
+       !this.enabled ||
++      !this.newTabRequested ||
+       window.gBrowser.preloadedBrowser ||
+       !window.toolbar.visible ||
+       window.document.hidden
+@@ -147,6 +152,8 @@
+   },
+ 
+   getPreloadedBrowser(window) {
++    // Only called when a tab with the new tab URL opens.
++    this.newTabRequested = true;
+     if (!this.enabled) {
+       return null;
+     }
+@@ -176,7 +183,10 @@
+   },
+ 
+   removePreloadedBrowser(window) {
++    // Not a new tab request: keep the flag as it was.
++    let requested = this.newTabRequested;
+     let browser = this.getPreloadedBrowser(window);
++    this.newTabRequested = requested;
+     if (browser) {
+       window.gBrowser.getPanel(browser).remove();
+     }
+--- a/dom/media/MediaFormatReader.cpp
++++ b/dom/media/MediaFormatReader.cpp
+@@ -1676,13 +1676,23 @@
+   return p;
+ }
+ 
++int32_t MediaFormatReader::AudioDemuxBatchSize() const {
++  // Only worth it when the decoder takes several samples per request.
++  if (!mAudio.mDecoder || !mAudio.mDecoder->CanDecodeBatch() ||
++      mAudio.mTimeThreshold.isSome()) {
++    return 1;
++  }
++  return int32_t(std::clamp<uint32_t>(
++      StaticPrefs::media_audio_decode_batch_size(), 1, 64));
++}
++
+ void MediaFormatReader::DoDemuxAudio() {
+   AUTO_PROFILER_LABEL("MediaFormatReader::DoDemuxAudio", MEDIA_PLAYBACK);
+   using SamplesPromise = MediaTrackDemuxer::SamplesPromise;
+ 
+   DDLOG(DDLogCategory::Log, "audio_demuxing", DDNoValue{});
+   PerformanceRecorder<PlaybackStage> perfRecorder(MediaStage::RequestDemux);
+-  auto p = mAudio.mTrackDemuxer->GetSamples(1);
++  auto p = mAudio.mTrackDemuxer->GetSamples(AudioDemuxBatchSize());
+ 
+   RefPtr<MediaFormatReader> self = this;
+   if (mAudio.mFirstDemuxedSampleTime.isNothing()) {
+@@ -2260,6 +2270,10 @@
+     return;
+   }
+ 
++  if (aTrack == TrackInfo::kAudioTrack && DecodeAudioBatch()) {
++    return;
++  }
++
+   LOGV("{} Input:{} (dts:{} kf:{})", TrackTypeToStr(aTrack),
+        sample->mTime.ToMicroseconds(), sample->mTimecode.ToMicroseconds(),
+        sample->mKeyframe);
+@@ -2274,6 +2288,127 @@
+   decoder.mQueuedSamples.RemoveElementAt(0);
+ }
+ 
++// Joins runs of contiguous decoded audio with the same format into one
++// AudioData each.
++static void JoinAudio(MediaDataDecoder::DecodedData& aResults) {
++  if (aResults.Length() < 2) {
++    return;
++  }
++  MediaDataDecoder::DecodedData out;
++  size_t i = 0;
++  while (i < aResults.Length()) {
++    size_t j = i + 1;
++    AudioData* first = aResults[i]->As<AudioData>();
++    if (aResults[i]->mType == MediaData::Type::AUDIO_DATA &&
++        first->Frames() > 0) {
++      size_t frames = first->Frames();
++      TimeUnit end = first->GetEndTime();
++      for (; j < aResults.Length(); j++) {
++        if (aResults[j]->mType != MediaData::Type::AUDIO_DATA) {
++          break;
++        }
++        AudioData* a = aResults[j]->As<AudioData>();
++        // Contiguous within one frame, same format, bounded size.
++        TimeUnit gap = a->mTime - end;
++        if (a->mChannels != first->mChannels || a->mRate != first->mRate ||
++            a->mChannelMap != first->mChannelMap || a->Frames() == 0 ||
++            !gap.IsValid() ||
++            std::abs(gap.ToMicroseconds()) * int64_t(first->mRate) >
++                1000000 ||
++            frames + a->Frames() > first->mRate) {
++          break;
++        }
++        frames += a->Frames();
++        end = a->GetEndTime();
++      }
++    }
++    if (j - i < 2) {
++      out.AppendElement(std::move(aResults[i]));
++      i++;
++      continue;
++    }
++    AlignedAudioBuffer buf;
++    size_t total = 0;
++    for (size_t k = i; k < j; k++) {
++      total += aResults[k]->As<AudioData>()->Data().Length();
++    }
++    if (!buf.SetLength(total)) {
++      for (size_t k = i; k < j; k++) {
++        out.AppendElement(std::move(aResults[k]));
++      }
++      i = j;
++      continue;
++    }
++    AudioDataValue* dst = buf.Data();
++    for (size_t k = i; k < j; k++) {
++      Span<AudioDataValue> src = aResults[k]->As<AudioData>()->Data();
++      PodCopy(dst, src.Elements(), src.Length());
++      dst += src.Length();
++    }
++    RefPtr<AudioData> joined =
++        new AudioData(first->mOffset, first->mTime, std::move(buf),
++                      first->mChannels, first->mRate, first->mChannelMap);
++    joined->mTimecode = first->mTimecode;
++    joined->mKeyframe = first->mKeyframe;
++    out.AppendElement(std::move(joined));
++    i = j;
++  }
++  aResults = std::move(out);
++}
++
++bool MediaFormatReader::DecodeAudioBatch() {
++  MOZ_ASSERT(OnTaskQueue());
++  auto& decoder = mAudio;
++  if (decoder.mQueuedSamples.Length() < 2 || !decoder.mDecoder->CanDecodeBatch() ||
++      decoder.mTimeThreshold.isSome() || decoder.HasPendingDrain()) {
++    return false;
++  }
++  // Take the leading run of plain samples of the current stream. Anything
++  // special (stream change, encryption, EOS marker) goes the usual way.
++  nsTArray<RefPtr<MediaRawData>> batch;
++  for (const RefPtr<MediaRawData>& s : decoder.mQueuedSamples) {
++    if (s->mEOS || s->mCrypto.IsEncrypted() ||
++        (s->mTrackInfo &&
++         s->mTrackInfo->GetID() != decoder.mLastStreamSourceID)) {
++      break;
++    }
++    batch.AppendElement(s);
++  }
++  const size_t count = batch.Length();
++  if (count < 2) {
++    return false;
++  }
++  LOGV("Audio batch input: {} samples from {}", count,
++       batch[0]->mTime.ToMicroseconds());
++  decoder.mNumSamplesInput += count;
++  decoder.mSizeOfQueue += count;
++  decoder.mFlushed = false;
++  for (const RefPtr<MediaRawData>& s : batch) {
++    decoder.StartRecordDecodingPerf(TrackInfo::kAudioTrack, s);
++  }
++  decoder.mQueuedSamples.RemoveElementsAt(0, count);
++
++  RefPtr<MediaFormatReader> self = this;
++  decoder.mDecoder->DecodeBatch(std::move(batch))
++      ->Then(
++          mTaskQueue, __func__,
++          [self, &decoder](MediaDataDecoder::DecodedData&& aResults) mutable {
++            decoder.mDecodeRequest.Complete();
++            const size_t before = aResults.Length();
++            JoinAudio(aResults);
++            const size_t joined = before - aResults.Length();
++            // One input sample is counted per output in the queue size.
++            decoder.mSizeOfQueue -= std::min<size_t>(joined, decoder.mSizeOfQueue);
++            self->NotifyNewOutput(TrackInfo::kAudioTrack, std::move(aResults));
++          },
++          [self, &decoder](const MediaResult& aError) {
++            decoder.mDecodeRequest.Complete();
++            self->NotifyError(TrackInfo::kAudioTrack, aError);
++          })
++      ->Track(decoder.mDecodeRequest);
++  return true;
++}
++
+ media::TimeUnit MediaFormatReader::GetInternalSeekTargetEndTime() const {
+   MOZ_ASSERT(OnTaskQueue());
+   return mVideo.mTimeThreshold ? mVideo.mTimeThreshold->EndTime()
+--- a/dom/media/MediaFormatReader.h
++++ b/dom/media/MediaFormatReader.h
+@@ -800,6 +800,10 @@
+   }
+ 
+   void DoDemuxAudio();
++  int32_t AudioDemuxBatchSize() const;
++  // Sends the leading queued audio samples to the decoder in one request.
++  // Returns false if batching doesn't apply.
++  bool DecodeAudioBatch();
+   void OnAudioDemuxCompleted(
+       const RefPtr<MediaTrackDemuxer::SamplesHolder>& aSamples);
+   void OnAudioDemuxFailed(const MediaResult& aError) {
+--- a/dom/media/mediasource/MediaSourceDemuxer.cpp
++++ b/dom/media/mediasource/MediaSourceDemuxer.cpp
+@@ -511,7 +511,32 @@
+     }
+   }
+   RefPtr<SamplesHolder> samples = new SamplesHolder;
++  RefPtr<TrackInfoSharedPtr> info = sample->mTrackInfo;
+   samples->AppendSample(std::move(sample));
++  // Hand out more of what is already buffered when asked for it; stop at the
++  // first missing sample or stream change, the next request deals with it.
++  for (int32_t i = 1; i < aNumSamples; i++) {
++    MediaResult result = NS_OK;
++    RefPtr<MediaRawData> next =
++        mManager->GetSample(mType, MediaSourceDemuxer::EOS_FUZZ, result);
++    if (!next) {
++      break;
++    }
++    if (next->mTrackInfo != info || !next->HasValidTime()) {
++      mNextSample = Some(std::move(next));
++      break;
++    }
++    samples->AppendSample(std::move(next));
++  }
++  if (samples->GetSamples().Length() > 1) {
++    MutexAutoLock lock(Mutex());
++    mLock.ClearCurrentAccess();
++    mLock.NoteExclusiveAccess();
++    if (mNextRandomAccessPoint <= samples->GetSamples().LastElement()->mTime) {
++      mNextRandomAccessPoint = mManager->GetNextRandomAccessPoint(
++          mType, MediaSourceDemuxer::EOS_FUZZ);
++    }
++  }
+   return SamplesPromise::CreateAndResolve(samples, __func__);
+ }
+ 
+--- a/gfx/gl/GLContextEGL.h
++++ b/gfx/gl/GLContextEGL.h
+@@ -144,7 +144,12 @@
+   static void DestroySurface(EglDisplay&, const EGLSurface aSurface);
+ 
+ #ifdef MOZ_X11
+-  static bool FindVisual(int* const out_visualId);
++  // aOpaque: pick a visual without alpha (24 bit). Used on X11 screens without
++  // a compositing manager, where alpha can't be shown anyway and a 32 bit
++  // window keeps the X server from flipping our buffers (it has to copy).
++  static bool FindVisual(int* const out_visualId, bool aOpaque = false);
++  // Whether windows got an opaque (24 bit) visual, see FindVisual().
++  static bool OpaqueWindowConfig();
+ #endif
+ 
+  protected:
+--- a/gfx/gl/GLContextProviderEGL.cpp
++++ b/gfx/gl/GLContextProviderEGL.cpp
+@@ -58,6 +58,7 @@
+ #include "gfxPlatform.h"
+ #include "gfxUtils.h"
+ #include "mozilla/Preferences.h"
++#include <atomic>
+ #include "mozilla/Services.h"
+ #include "mozilla/StaticPrefs_gfx.h"
+ #include "mozilla/StaticPrefs_gl.h"
+@@ -244,7 +245,8 @@
+       return nullptr;
+     }
+   } else if (kIsLinux) {
+-    const int bpp = 32;
++    // Must match the window visual picked by FindVisual().
++    const int bpp = GLContextEGL::OpaqueWindowConfig() ? 24 : 32;
+     if (!CreateConfig(*egl, &config, bpp, false, aUseGles)) {
+       gfxCriticalNote << "Failed to create EGLConfig for WebRender!";
+       return nullptr;
+@@ -1105,7 +1107,12 @@
+ 
+ #ifdef MOZ_X11
+ /* static */
+-bool GLContextEGL::FindVisual(int* const out_visualId) {
++static std::atomic<bool> gOpaqueWindowConfig{false};
++
++/* static */
++bool GLContextEGL::OpaqueWindowConfig() { return gOpaqueWindowConfig; }
++
++bool GLContextEGL::FindVisual(int* const out_visualId, bool aOpaque) {
+   nsCString discardFailureId;
+   const auto egl = DefaultEglDisplay(&discardFailureId);
+   if (!egl) {
+@@ -1115,7 +1122,7 @@
+   }
+ 
+   EGLConfig config;
+-  const int bpp = 32;
++  const int bpp = aOpaque ? 24 : 32;
+   if (!CreateConfig(*egl, &config, bpp, /* aEnableDepthBuffer */ false,
+                     /* aUseGles */ false, /* aAllowFallback */ false)) {
+     // We are on a buggy driver. Do not return a visual so a fallback path can
+@@ -1123,6 +1130,7 @@
+     return false;
+   }
+   if (egl->fGetConfigAttrib(config, LOCAL_EGL_NATIVE_VISUAL_ID, out_visualId)) {
++    gOpaqueWindowConfig = aOpaque;
+     return true;
+   }
+   return false;
+--- a/gfx/layers/opengl/DMABUFTextureHostOGL.cpp
++++ b/gfx/layers/opengl/DMABUFTextureHostOGL.cpp
+@@ -10,6 +10,7 @@
+ #include "mozilla/webrender/WebRenderAPI.h"
+ #include "mozilla/widget/DMABufFormats.h"
+ #include "mozilla/widget/DMABufSurface.h"
++#include "mozilla/WidgetUtilsGtk.h"
+ 
+ namespace mozilla::layers {
+ 
+@@ -196,6 +197,15 @@
+   bool supportsDirectComposition =
+       widget::GetGlobalDMABufFormats()->SupportsDirectComposition(
+           mSurface->GetFormat());
++#ifdef MOZ_X11
++  // X11 has no compositor layers; flagging NV12 video lets WebRender pass the
++  // external image through so RenderCompositorEGL can present full-screen
++  // video frames directly (VA-API) instead of compositing them.
++  if (widget::GdkIsX11Display() &&
++      mSurface->GetFormat() == gfx::SurfaceFormat::NV12) {
++    supportsDirectComposition = true;
++  }
++#endif
+ 
+   switch (mSurface->GetFormat()) {
+     case gfx::SurfaceFormat::R8G8B8X8:
+--- a/gfx/webrender_bindings/RenderCompositor.cpp
++++ b/gfx/webrender_bindings/RenderCompositor.cpp
+@@ -196,6 +196,13 @@
+   compositor->SetBufferDamageRegion(aRects, aNRects);
+ }
+ 
++bool wr_partial_present_compositor_try_present_external_surface(
++    void* aCompositor, wr::ExternalImageId aExternalImageId,
++    wr::DeviceIntRect aDst) {
++  RenderCompositor* compositor = static_cast<RenderCompositor*>(aCompositor);
++  return compositor->TryPresentExternalSurface(aExternalImageId, aDst);
++}
++
+ /* static */
+ UniquePtr<RenderCompositor> RenderCompositor::Create(
+     const RefPtr<widget::CompositorWidget>& aWidget, nsACString& aError) {
+--- a/gfx/webrender_bindings/RenderCompositor.h
++++ b/gfx/webrender_bindings/RenderCompositor.h
+@@ -218,6 +218,14 @@
+   virtual void SetBufferDamageRegion(const wr::DeviceIntRect* aRects,
+                                      size_t aNumRects) {}
+ 
++  // Present the external image (a video frame) directly into aDst of the
++  // window instead of compositing this frame. WebRender only asks when that
++  // video is the only change on screen. EndFrame() must then not present.
++  virtual bool TryPresentExternalSurface(wr::ExternalImageId aExternalImageId,
++                                         const wr::DeviceIntRect& aDst) {
++    return false;
++  }
++
+   // Whether the surface origin is top-left.
+   virtual bool SurfaceOriginIsTopLeft() { return false; }
+ 
+--- a/gfx/webrender_bindings/RenderCompositorEGL.cpp
++++ b/gfx/webrender_bindings/RenderCompositorEGL.cpp
+@@ -30,6 +30,16 @@
+ #  include "mozilla/widget/AndroidCompositorWidget.h"
+ #endif
+ 
++#ifdef MOZ_X11
++#  include "DirectVideoX11.h"
++#  include "mozilla/TimeStamp.h"
++#  include "mozilla/WidgetUtilsGtk.h"
++#  include "mozilla/webrender/RenderDMABUFTextureHost.h"
++#  include "mozilla/webrender/RenderThread.h"
++#  include "mozilla/widget/DMABufSurface.h"
++#  include "mozilla/widget/GtkCompositorWidget.h"
++#endif
++
+ namespace mozilla::wr {
+ 
+ extern LazyLogModule gRenderThreadLog;
+@@ -149,6 +159,27 @@
+ #endif
+ 
+   RenderedFrameId frameId = GetNextRenderFrameId();
++#ifdef MOZ_X11
++  {
++    static const bool sDbg = !!getenv("MOZ_DBG_VSYNC");
++    static int sDirect = 0, sSwap = 0, sTryFail = 0;
++    static TimeStamp sLast = TimeStamp::Now();
++    if (sDbg) {
++      if (mDirectPresented) sDirect++; else sSwap++;
++      sTryFail = mDbgTryFail;
++      double secs = (TimeStamp::Now() - sLast).ToSeconds();
++      if (secs >= 5.0) {
++        printf_stderr("DBGDIRECT direct=%.1f/s swap=%.1f/s tryfail_total=%d\n", sDirect / secs, sSwap / secs, sTryFail);
++        sDirect = 0; sSwap = 0; sLast = TimeStamp::Now();
++      }
++    }
++  }
++  if (mDirectPresented) {
++    // The video frame went straight to the window; nothing was composited.
++    mDirectPresented = false;
++    return frameId;
++  }
++#endif
+ #ifdef MOZ_WIDGET_GTK
+   if (mWidget->IsHidden()) {
+     return frameId;
+@@ -186,6 +217,69 @@
+   return frameId;
+ }
+ 
++#ifdef MOZ_X11
++bool RenderCompositorEGL::TryPresentExternalSurface(
++    wr::ExternalImageId aExternalImageId, const wr::DeviceIntRect& aDst) {
++  static const bool sEnabled = !getenv("MOZ_DISABLE_DIRECT_VIDEO");
++  if (!sEnabled || mDirectVideoFailed || !widget::GdkIsX11Display()) {
++    return false;
++  }
++  auto* gtkWidget = mWidget->AsGTK();
++  if (!gtkWidget || mWidget->IsHidden() || !gtkWidget->XWindow()) {
++    return false;
++  }
++  RenderTextureHost* texture =
++      RenderThread::Get()->GetRenderTexture(aExternalImageId);
++  RenderDMABUFTextureHost* dmabuf =
++      texture ? texture->AsRenderDMABUFTextureHost() : nullptr;
++  if (!dmabuf) {
++    return false;
++  }
++  RefPtr<DMABufSurface> surface = dmabuf->GetSurface();
++  DMABufSurfaceYUV* yuv = surface ? surface->GetAsDMABufSurfaceYUV() : nullptr;
++  VADRMPRIMESurfaceDescriptor desc;
++  if (!yuv || !yuv->GetVADRMPRIMESurfaceDescriptor(desc) ||
++      desc.num_objects < 1 || desc.num_objects > 2) {
++    return false;
++  }
++  if (!mDirectVideo) {
++    mDirectVideo = DirectVideoX11::Create(gtkWidget->XWindow());
++    if (!mDirectVideo) {
++      mDirectVideoFailed = true;  // Not available here; don't retry.
++      return false;
++    }
++  }
++  DirectVideoFrame f;
++  f.mPID = yuv->GetPID();
++  f.mUID = yuv->GetUID();
++  f.mWidth = yuv->GetWidth(0);
++  f.mHeight = yuv->GetHeight(0);
++  f.mAlignedWidth = desc.width;
++  f.mAlignedHeight = desc.height;
++  f.mNumObjects = desc.num_objects;
++  for (uint32_t i = 0; i < desc.num_objects; i++) {
++    f.mFds[i] = desc.objects[i].fd;
++    f.mSizes[i] = desc.objects[i].size;
++    f.mModifiers[i] = desc.objects[i].drm_format_modifier;
++  }
++  for (int i = 0; i < 2; i++) {
++    f.mObjectIndex[i] = desc.layers[i].object_index[0];
++    f.mOffsets[i] = desc.layers[i].offset[0];
++    f.mPitches[i] = desc.layers[i].pitch[0];
++  }
++  f.mBT601 = yuv->GetYUVColorSpace() == gfx::YUVColorSpace::BT601;
++  const auto size = GetBufferSize();
++  if (!mDirectVideo->Present(f, aDst.min.x, aDst.min.y,
++                             aDst.max.x - aDst.min.x, aDst.max.y - aDst.min.y,
++                             size.width, size.height)) {
++    mDbgTryFail++;
++    return false;
++  }
++  mDirectPresented = true;
++  return true;
++}
++#endif
++
+ void RenderCompositorEGL::Pause() {
+   if (kIsAndroid) {
+     DestroyEGLSurface();
+--- a/gfx/webrender_bindings/RenderCompositorEGL.h
++++ b/gfx/webrender_bindings/RenderCompositorEGL.h
+@@ -44,6 +44,10 @@
+   uint32_t GetMaxPartialPresentRects() override;
+   bool ShouldDrawPreviousPartialPresentRegions() override;
+   size_t GetBufferAge() const override;
++#ifdef MOZ_X11
++  bool TryPresentExternalSurface(wr::ExternalImageId aExternalImageId,
++                                 const wr::DeviceIntRect& aDst) override;
++#endif
+   void SetBufferDamageRegion(const wr::DeviceIntRect* aRects,
+                              size_t aNumRects) override;
+ 
+@@ -59,6 +63,13 @@
+   RefPtr<gl::GLContext> mGL;
+ 
+   EGLSurface mEGLSurface;
++#ifdef MOZ_X11
++  // Set when this frame's video was presented directly (no swap needed).
++  bool mDirectPresented = false;
++  int mDbgTryFail = 0;
++  UniquePtr<class DirectVideoX11> mDirectVideo;
++  bool mDirectVideoFailed = false;
++#endif
+ 
+   // Whether we are in the process of handling a NEW_SURFACE error. On Android
+   // this is used to allow the widget an opportunity to recover from the first
+--- a/gfx/webrender_bindings/moz.build
++++ b/gfx/webrender_bindings/moz.build
+@@ -136,6 +136,7 @@
+ ]
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++    SOURCES += ["DirectVideoX11.cpp"]
+ 
+ COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]
+ 
+--- a/gfx/webrender_bindings/src/bindings.rs
++++ b/gfx/webrender_bindings/src/bindings.rs
+@@ -1540,6 +1540,11 @@
+         rects: *const DeviceIntRect,
+         n_rects: usize,
+     );
++    fn wr_partial_present_compositor_try_present_external_surface(
++        compositor: *mut c_void,
++        external_image_id: ExternalImageId,
++        dst: DeviceIntRect,
++    ) -> bool;
+ }
+ 
+ pub struct WrCompositor(*mut c_void);
+@@ -2080,6 +2085,10 @@
+             wr_partial_present_compositor_set_buffer_damage_region(self.0, rects.as_ptr(), rects.len());
+         }
+     }
++
++    fn try_present_external_surface(&mut self, external_image_id: ExternalImageId, dst: DeviceIntRect) -> bool {
++        unsafe { wr_partial_present_compositor_try_present_external_surface(self.0, external_image_id, dst) }
++    }
+ }
+ 
+ /// A wrapper around a strong reference to a Shaders object, and around the
+--- a/gfx/wr/webrender/src/composite.rs
++++ b/gfx/wr/webrender/src/composite.rs
+@@ -1749,6 +1749,18 @@
+     /// (calculated using the buffer age). Must be called before anything has been rendered
+     /// to the main framebuffer.
+     fn set_buffer_damage_region(&mut self, rects: &[DeviceIntRect]);
++
++    /// Present the external image (a video frame) directly into `dst` of the
++    /// window, bypassing composition (e.g. VA-API vaPutSurface on X11). Only
++    /// called when that video is the only thing on screen that changed. Returns
++    /// false if not supported, in which case the frame is composited normally.
++    fn try_present_external_surface(
++        &mut self,
++        _external_image_id: ExternalImageId,
++        _dst: DeviceIntRect,
++    ) -> bool {
++        false
++    }
+ }
+ 
+ /// Information about an opaque surface used to occlude tiles.
+--- a/gfx/wr/webrender/src/renderer/composite.rs
++++ b/gfx/wr/webrender/src/renderer/composite.rs
+@@ -1376,6 +1376,227 @@
+         }
+     }
+ 
++    /// Direct video present (Draw compositor): if the only change in this frame
++    /// is a single opaque, fully visible YUV video surface with an external image,
++    /// and nothing in front of it, hand that frame to the compositor client to
++    /// present directly instead of compositing the whole frame with GL.
++    pub(super) fn try_direct_present(
++        &mut self,
++        composite_state: &CompositeState,
++        device_size: DeviceIntSize,
++    ) -> bool {
++        let r = self.try_direct_present_impl(composite_state, device_size);
++        if r != 0 && r != 5 && r != 13 {
++            self.direct_streak = 0;
++        }
++        if r == 8 {
++            self.outside_black = None;
++        }
++        {
++            use std::sync::atomic::{AtomicUsize, Ordering};
++            static COUNTS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
++            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
++            if std::env::var_os("MOZ_DBG_VSYNC").is_some() {
++                COUNTS[r as usize].fetch_add(1, Ordering::Relaxed);
++                let mut last = LAST.lock().unwrap();
++                let now = std::time::Instant::now();
++                let start = *last.get_or_insert(now);
++                if now.duration_since(start).as_secs_f32() >= 5.0 {
++                    let v: Vec<usize> = COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
++                    eprintln!("DBGELIG ok={} notdraw/redraw={} 2video/alpha={} noid={} not8bit={} videoclean={} clipped={} novideo={} tiledirty={} infront={} presentfail={} notblack={} uncovered={} warmup={}",
++                              v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13]);
++                    *last = Some(now);
++                }
++            }
++        }
++        r == 0
++    }
++
++    fn try_direct_present_impl(
++        &mut self,
++        composite_state: &CompositeState,
++        device_size: DeviceIntSize,
++    ) -> u8 {
++        if !matches!(self.current_compositor_kind, CompositorKind::Draw { .. }) ||
++            self.debug_overlay_state.is_enabled ||
++            (self.force_redraw && !self.last_frame_direct) {
++            return 1;
++        }
++        let mut video: Option<(api::ExternalImageId, DeviceIntRect, i32)> = None;
++        for tile in &composite_state.tiles {
++            if let CompositeTileSurface::ExternalSurface { external_surface_index } = tile.surface {
++                if video.is_some() || tile.kind != TileKind::Opaque {
++                    return 2;
++                }
++                let surface = &composite_state.external_surfaces[external_surface_index.0];
++                let id = match surface.external_image_id {
++                    Some(id) => id,
++                    None => return 3,
++                };
++                if !matches!(surface.color_data,
++                             ResolvedExternalSurfaceColorData::Yuv { channel_bit_depth: 8, .. }) {
++                    return 4;
++                }
++                if tile.local_dirty_rect.is_empty() {
++                    return 5; // video unchanged: the normal path has nothing to do
++                }
++                let rect = composite_state.get_device_rect(&tile.local_rect, tile.transform_index);
++                let fb = DeviceRect::from_size(device_size.to_f32());
++                let visible = rect.intersection_unchecked(&tile.device_clip_rect)
++                    .intersection_unchecked(&fb);
++                // Allow sub-pixel differences (rounding of the video box).
++                let tol = 2.0;
++                if visible.is_empty() ||
++                    (visible.min.x - rect.min.x).abs() > tol || (visible.min.y - rect.min.y).abs() > tol ||
++                    (visible.max.x - rect.max.x).abs() > tol || (visible.max.y - rect.max.y).abs() > tol {
++                    if std::env::var_os("MOZ_DBG_VSYNC").is_some() {
++                        use std::sync::atomic::{AtomicUsize, Ordering};
++                        static N: AtomicUsize = AtomicUsize::new(0);
++                        if N.fetch_add(1, Ordering::Relaxed) % 240 == 0 {
++                            eprintln!("DBGELIG clipped rect={:?} clip={:?} fb={:?}", rect, tile.device_clip_rect, fb);
++                        }
++                    }
++                    return 6; // clipped or partially off screen
++                }
++                video = Some((id, visible.round().to_i32(), tile.z_id.0));
++            }
++        }
++        let (id, dst, video_z) = match video {
++            Some(v) => v,
++            None => return 7,
++        };
++        let dst_f = dst.to_f32();
++        let fb = DeviceRect::from_size(device_size.to_f32());
++        // The presented buffer holds the video on opaque black, so everything
++        // else that is visible must be opaque black too.
++        let inner = dst_f.inflate(2.0, 2.0);
++        let mut black: Vec<DeviceRect> = Vec::new();
++        let mut needs_verify = false;
++        let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
++        let mut mix = |v: f32| {
++            sig = (sig ^ (v.to_bits() as u64)).wrapping_mul(0x100_0000_01b3);
++        };
++        for v in [dst_f.min.x, dst_f.min.y, dst_f.max.x, dst_f.max.y] {
++            mix(v);
++        }
++        for tile in &composite_state.tiles {
++            if let CompositeTileSurface::ExternalSurface { .. } = tile.surface {
++                continue;
++            }
++            let vis = composite_state
++                .get_device_rect(&tile.local_rect, tile.transform_index)
++                .intersection_unchecked(&tile.device_clip_rect)
++                .intersection_unchecked(&fb);
++            if !vis.is_empty() {
++                let is_black = match tile.surface {
++                    CompositeTileSurface::Color { color } =>
++                        color.a >= 0.999 && color.r <= 1.0 / 255.0 &&
++                        color.g <= 1.0 / 255.0 && color.b <= 1.0 / 255.0,
++                    _ => false,
++                };
++                if is_black {
++                    black.push(vis);
++                } else if !inner.contains_box(&vis) &&
++                          !(tile.z_id.0 < video_z && vis.intersects(&dst_f)) {
++                    // Rasterized content outside the video (letterbox, hidden
++                    // overlays): whether it is black is verified from the
++                    // composited pixels below. Tiles on top of the video are
++                    // rejected further down.
++                    needs_verify = true;
++                    for v in [vis.min.x, vis.min.y, vis.max.x, vis.max.y, tile.z_id.0 as f32] {
++                        mix(v);
++                    }
++                    black.push(vis);
++                } else if !inner.contains_box(&vis) {
++                    if std::env::var_os("MOZ_DBG_VSYNC").is_some() {
++                        use std::sync::atomic::{AtomicUsize, Ordering};
++                        static N: AtomicUsize = AtomicUsize::new(0);
++                        if N.fetch_add(1, Ordering::Relaxed) % 120 == 0 {
++                            let kind = match tile.surface {
++                                CompositeTileSurface::Texture { .. } => "texture".to_string(),
++                                CompositeTileSurface::Color { color } => format!("color {:?}", color),
++                                CompositeTileSurface::ExternalSurface { .. } => "external".to_string(),
++                            };
++                            eprintln!("DBGELIG notblack tile {} opaque={} z={} video_z={} vis={:?} video={:?} ntiles={}",
++                                      kind, tile.kind == TileKind::Opaque, tile.z_id.0, video_z, vis, dst_f,
++                                      composite_state.tiles.len());
++                        }
++                    }
++                    return 11; // visible non-black content outside the video
++                }
++            }
++            // Everything else must be unchanged since the last presented frame...
++            if !tile.local_dirty_rect.is_empty() {
++                return 8;
++            }
++            // ...and nothing may be drawn on top of the video.
++            // Smaller z ids are in front (z ids are assigned front to back).
++            if tile.z_id.0 < video_z {
++                let rect = composite_state
++                    .get_device_rect(&tile.local_rect, tile.transform_index)
++                    .intersection(&tile.device_clip_rect);
++                if let Some(rect) = rect {
++                    if rect.intersects(&dst_f) {
++                        if std::env::var_os("MOZ_DBG_VSYNC").is_some() {
++                            use std::sync::atomic::{AtomicUsize, Ordering};
++                            static N: AtomicUsize = AtomicUsize::new(0);
++                            if N.fetch_add(1, Ordering::Relaxed) % 240 == 0 {
++                                let kind = match tile.surface {
++                                    CompositeTileSurface::Texture { .. } => "texture",
++                                    CompositeTileSurface::Color { .. } => "color",
++                                    CompositeTileSurface::ExternalSurface { .. } => "external",
++                                };
++                                eprintln!("DBGELIG infront tile {} opaque={} z={} video_z={} rect={:?} valid={:?} video={:?} ntiles={}",
++                                          kind, tile.kind == TileKind::Opaque, tile.z_id.0, video_z, rect,
++                                          composite_state.get_device_rect(&tile.local_valid_rect, tile.transform_index),
++                                          dst_f, composite_state.tiles.len());
++                            }
++                        }
++                        return 9;
++                    }
++                }
++            }
++        }
++        // Nothing may be left uncovered (it would show the clear colour).
++        let step = 32.0;
++        let mut y = 0.0;
++        while y < fb.max.y {
++            let mut x = 0.0;
++            while x < fb.max.x {
++                let p = DevicePoint::new((x + step * 0.5).min(fb.max.x - 1.0),
++                                         (y + step * 0.5).min(fb.max.y - 1.0));
++                if !dst_f.contains(p) && !black.iter().any(|r| r.contains(p)) {
++                    return 12;
++                }
++                x += step;
++            }
++            y += step;
++        }
++        if needs_verify {
++            if self.outside_sig != sig {
++                self.outside_sig = sig;
++                self.outside_black = None;
++            }
++            match self.outside_black {
++                Some(true) => {}
++                Some(false) => return 11,
++                None => {
++                    // Composite normally this frame and check its pixels.
++                    self.black_verify_pending = Some(dst);
++                    return 13;
++                }
++            }
++        }
++        self.direct_streak = self.direct_streak.saturating_add(1);
++        if self.direct_streak < 12 {
++            return 13; // stay on the composited path until stable
++        }
++        match self.compositor_config.partial_present() {
++            Some(compositor) => if compositor.try_present_external_surface(id, dst) { 0 } else { 10 },
++            None => 10,
++        }
++    }
++
+     pub(super) fn composite_frame(
+         &mut self,
+         frame: &mut Frame,
+--- a/gfx/wr/webrender/src/renderer/init.rs
++++ b/gfx/wr/webrender/src/renderer/init.rs
+@@ -807,6 +807,10 @@
+         documents_seen: FastHashSet::default(),
+         force_redraw: true,
+         last_frame_direct: false,
++        direct_streak: 0,
++        black_verify_pending: None,
++        outside_black: None,
++        outside_sig: 0,
+         compositor_config: options.compositor_config,
+         current_compositor_kind: compositor_kind,
+         limit_sdr_yuv_external_composites: options.limit_sdr_yuv_external_composites,
+--- a/gfx/wr/webrender/src/renderer/mod.rs
++++ b/gfx/wr/webrender/src/renderer/mod.rs
+@@ -833,6 +833,16 @@
+     /// If true, partial present state has been reset and everything needs to
+     /// be drawn on the next render.
+     force_redraw: bool,
++    /// The previous frame was presented directly (no composite).
++    last_frame_direct: bool,
++    /// Consecutive frames eligible for direct present (hysteresis).
++    direct_streak: u32,
++    /// Direct present: verify after this composite that all pixels outside
++    /// this rect (the video) are black.
++    black_verify_pending: Option<DeviceIntRect>,
++    /// Result of that check for the layout `outside_sig` (None = unknown).
++    outside_black: Option<bool>,
++    outside_sig: u64,
+ 
+     /// State related to the debug / profiling overlays
+     debug_overlay_state: DebugOverlayState,
+@@ -3915,6 +3925,23 @@
+         // picture cache and texture cache targets will be updated.
+         // TODO(gw): Split Frame so that it's clearer when a composite
+         //           is occurring.
++        // Direct video present: when it succeeds, nothing is composited this
++        // frame. Treating it like a frame without a composite also forces a full
++        // redraw on the next composited frame, as the window content changed
++        // behind the GL swap chain's back.
++        let device_size = match device_size {
++            Some(size) if self.try_direct_present(&frame.composite_state, size) => {
++                self.last_frame_direct = true;
++                None
++            }
++            other => {
++                if other.is_some() {
++                    self.last_frame_direct = false;
++                }
++                other
++            }
++        };
++
+         let present_mode = device_size.and_then(|device_size| {
+             self.calculate_dirty_rects(
+                 buffer_age,
+@@ -4104,6 +4131,16 @@
+             present_mode,
+         );
+ 
++        if let Some(dst) = self.black_verify_pending.take() {
++            if let Some(size) = device_size {
++                let ok = self.outside_is_black(size, dst);
++                if std::env::var_os("MOZ_DBG_VSYNC").is_some() {
++                    eprintln!("DBGELIG black check video={:?} -> {}", dst, ok);
++                }
++                self.outside_black = Some(ok);
++            }
++        }
++
+         frame.has_been_rendered = true;
+ 
+         Self::maybe_evict_gpu_buffer_texture(
+@@ -4167,6 +4204,38 @@
+     }
+ 
+     /// Reads back the presented frame; used by Gecko's WR bindings.
++    /// True if every pixel of the just composited frame outside `video` is
++    /// (nearly) black. Reads the whole frame once; only used when the layout
++    /// around a video changes.
++    pub(super) fn outside_is_black(&mut self, size: DeviceIntSize, video: DeviceIntRect) -> bool {
++        let (w, h) = (size.width, size.height);
++        if w <= 0 || h <= 0 {
++            return false;
++        }
++        let mut px = vec![0u8; (w * h * 4) as usize];
++        self.device.read_pixels_into(
++            ReadTarget::Default,
++            FramebufferIntRect::from_size(FramebufferIntSize::new(w, h)),
++            ImageFormat::RGBA8,
++            &mut px,
++        );
++        let flip = !self.device.surface_origin_is_top_left();
++        let inner = video.inflate(2, 2);
++        for fy in (0..h).step_by(2) {
++            let y = if flip { h - 1 - fy } else { fy };
++            for x in (0..w).step_by(2) {
++                if inner.contains(DeviceIntPoint::new(x, y)) {
++                    continue;
++                }
++                let i = ((fy * w + x) * 4) as usize;
++                if px[i] > 3 || px[i + 1] > 3 || px[i + 2] > 3 {
++                    return false;
++                }
++            }
++        }
++        true
++    }
++
+     pub fn read_pixels_into(&mut self, rect: FramebufferIntRect, format: ImageFormat, output: &mut [u8]) {
+         self.device.read_pixels_into(ReadTarget::Default, rect, format, output);
+     }
+--- a/memory/build/Mutex.h
++++ b/memory/build/Mutex.h
+@@ -53,7 +53,7 @@
+ {
+ #if defined(XP_DARWIN)
+   os_unfair_lock mMutex = OS_UNFAIR_LOCK_INIT;
+-#elif defined(XP_LINUX) && !defined(ANDROID)
++#elif defined(XP_LINUX) && !defined(ANDROID) && defined(__GLIBC__)
+   pthread_mutex_t mMutex = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP;
+ #elif !defined(XP_WIN)
+   pthread_mutex_t mMutex = PTHREAD_MUTEX_INITIALIZER;
+@@ -82,7 +82,7 @@
+     return true;
+ #elif defined(XP_DARWIN)
+     mMutex = OS_UNFAIR_LOCK_INIT;
+-#elif defined(XP_LINUX) && !defined(ANDROID)
++#elif defined(XP_LINUX) && !defined(ANDROID) && defined(__GLIBC__)
+     pthread_mutexattr_t attr;
+     if (pthread_mutexattr_init(&attr) != 0) {
+       return false;
+--- a/memory/build/malloc_decls.h
++++ b/memory/build/malloc_decls.h
+@@ -38,8 +38,12 @@
+ // declares the functions in question as `throw()`.  Not all platforms
+ // consistent declare certain functions as `throw()`, though.
+ 
+-// Bionic and OS X don't seem to care about `throw()`ness.
+-#  if defined(ANDROID) || defined(XP_DARWIN)
++// Bionic, OS X and musl don't seem to care about `throw()`ness.
++#  if defined(__linux__) && !defined(ANDROID)
++#    include <stdlib.h>  // Defines __GLIBC__ on glibc.
++#  endif
++#  if defined(ANDROID) || defined(XP_DARWIN) || \
++      (defined(__linux__) && !defined(__GLIBC__))
+ #    undef NOTHROW_MALLOC_DECL
+ #    define NOTHROW_MALLOC_DECL MALLOC_DECL
+ // Some places don't care about the distinction.
+--- a/modules/libpref/init/StaticPrefList.yaml
++++ b/modules/libpref/init/StaticPrefList.yaml
+@@ -13459,6 +13459,15 @@
+   value: false
+   mirror: once
+ 
++# Maximum number of compressed audio samples demuxed and sent to the decoder
++# in one go, when the decoder supports batches (remote decoders do). Fewer
++# round trips between the media threads and the decoder process means fewer
++# wakeups; 1 disables batching.
++- name: media.audio.decode-batch-size
++  type: RelaxedAtomicUint32
++  value: 8
++  mirror: always
++
+ # Whether to check the decoder supports recycling.
+ - name: media.decoder.recycle.enabled
+   type: RelaxedAtomicBool
+--- a/widget/gtk/DMABufSurface.cpp
++++ b/widget/gtk/DMABufSurface.cpp
+@@ -21,6 +21,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <sys/time.h>
+ #include <unistd.h>
+ #ifdef HAVE_EVENTFD
+@@ -647,7 +648,20 @@
+     const auto& gle = gl::GLContextEGL::Cast(gl);
+     const auto& egl = gle->mEgl;
+     if (egl->IsExtensionSupported(EGLExtension::ANDROID_native_fence_sync)) {
+-      FenceWaitFd(gl, new gfx::FileHandleWrapper(std::move(fd)));
++      // Make the GPU wait for the fence before sampling (server-side wait).
++      // A CPU wait (eglClientWaitSync) would stall this thread and, on i915,
++      // boost the GPU clock for every frame.
++      const EGLint attribs[] = {LOCAL_EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
++                                fd.get(), LOCAL_EGL_NONE};
++      EGLSync sync =
++          egl->fCreateSyncKHR(LOCAL_EGL_SYNC_NATIVE_FENCE_ANDROID, attribs);
++      if (sync) {
++        (void)fd.release();  // Owned by the EGLSync now.
++        egl->fWaitSync(sync, 0);
++        egl->fDestroySync(sync);
++      } else {
++        FenceWaitFd(gl, new gfx::FileHandleWrapper(std::move(fd)));
++      }
+     }
+     return;
+   }
+@@ -1965,6 +1979,46 @@
+   return ret;
+ }
+ 
++bool DMABufSurfaceYUV::GetVADRMPRIMESurfaceDescriptor(
++    VADRMPRIMESurfaceDescriptor& aDesc) {
++  if (mBufferPlaneCount != 2 || mFOURCCFormat != VA_FOURCC_NV12 ||
++      !mDmabufFds[0] || !mDmabufFds[1]) {
++    return false;
++  }
++  memset(&aDesc, 0, sizeof(aDesc));
++  aDesc.fourcc = VA_FOURCC_NV12;
++  aDesc.width = mWidthAligned[0];
++  aDesc.height = mHeightAligned[0];
++  // Planes usually live in one buffer object (VA exports one object with two
++  // layers; we hold a dup'ed fd per plane). Describe it the same way.
++  struct stat st0, st1;
++  const int fd0 = mDmabufFds[0]->GetHandle();
++  const int fd1 = mDmabufFds[1]->GetHandle();
++  const bool sameObject = fstat(fd0, &st0) == 0 && fstat(fd1, &st1) == 0 &&
++                          st0.st_ino == st1.st_ino;
++  aDesc.num_objects = sameObject ? 1 : 2;
++  aDesc.num_layers = 2;
++  const uint32_t layerFormat[2] = {DRM_FORMAT_R8, DRM_FORMAT_GR88};
++  for (uint32_t i = 0; i < aDesc.num_objects; i++) {
++    int fd = i == 0 ? fd0 : fd1;
++    off_t size = lseek(fd, 0, SEEK_END);
++    if (size <= 0) {
++      return false;
++    }
++    aDesc.objects[i].fd = fd;
++    aDesc.objects[i].size = size;
++    aDesc.objects[i].drm_format_modifier = mBufferModifiers[i];
++  }
++  for (int i = 0; i < 2; i++) {
++    aDesc.layers[i].drm_format = layerFormat[i];
++    aDesc.layers[i].num_planes = 1;
++    aDesc.layers[i].object_index[0] = sameObject ? 0 : i;
++    aDesc.layers[i].offset[0] = mOffsets[i];
++    aDesc.layers[i].pitch[0] = mStrides[i];
++  }
++  return true;
++}
++
+ bool DMABufSurfaceYUV::Create(const SurfaceDescriptor& aDesc) {
+   return ImportSurfaceDescriptor(aDesc);
+ }
+--- a/widget/gtk/DMABufSurface.h
++++ b/widget/gtk/DMABufSurface.h
+@@ -313,6 +313,9 @@
+       const VADRMPRIMESurfaceDescriptor& aVaDesc, int aWidth, int aHeight);
+   static void ReleaseVADRMPRIMESurfaceDescriptor(
+       VADRMPRIMESurfaceDescriptor& aDesc);
++  // Describe this NV12 surface for importing it into VA-API (DRM PRIME 2).
++  // The file descriptors stay owned by the surface.
++  bool GetVADRMPRIMESurfaceDescriptor(VADRMPRIMESurfaceDescriptor& aDesc);
+   static already_AddRefed<DMABufSurfaceYUV> CreateYUVSurface(
+       mozilla::gl::GLContext* aGLContext, BufferSurface* aSourceSurface);
+ 
+--- a/widget/gtk/nsWindowX11.cpp
++++ b/widget/gtk/nsWindowX11.cpp
+@@ -117,8 +117,15 @@
+   int visualId = 0;
+   bool haveVisual = false;
+ 
++  // Without a compositing manager alpha can't be shown; an opaque (24 bit)
++  // window lets the X server flip our frames to the screen instead of copying.
++  bool opaque = false;
+   if (gfxVars::UseEGL()) {
+-    haveVisual = GLContextEGL::FindVisual(&visualId);
++    opaque = !mCompositedScreen;
++    haveVisual = GLContextEGL::FindVisual(&visualId, opaque);
++    if (!haveVisual) {
++      opaque = false;
++    }
+   }
+ 
+   // We are on GLX or use it as a fallback on Mesa, see
+@@ -143,7 +150,7 @@
+   }
+   if (gdkVisual) {
+     gtk_widget_set_visual(mShell, gdkVisual);
+-    mHasAlphaVisual = true;
++    mHasAlphaVisual = !opaque;
+     return true;
+   }
+ 
+--- /dev/null
++++ b/gfx/webrender_bindings/DirectVideoX11.h
+@@ -0,0 +1,56 @@
++/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef MOZILLA_GFX_DIRECTVIDEOX11_H
++#define MOZILLA_GFX_DIRECTVIDEOX11_H
++
++#include <stdint.h>
++#include "mozilla/UniquePtr.h"
++
++namespace mozilla::wr {
++
++// A decoded NV12 video frame in a dmabuf, described with plain types so that
++// this header doesn't depend on any libva header.
++struct DirectVideoFrame {
++  uint32_t mPID = 0;  // Identity of the (recycled) decoder buffer.
++  uint32_t mUID = 0;
++  uint32_t mWidth = 0;  // Visible size.
++  uint32_t mHeight = 0;
++  uint32_t mAlignedWidth = 0;  // Allocated size.
++  uint32_t mAlignedHeight = 0;
++  uint32_t mNumObjects = 0;
++  int mFds[2] = {-1, -1};
++  uint32_t mSizes[2] = {};
++  uint64_t mModifiers[2] = {};
++  uint32_t mObjectIndex[2] = {};  // Per plane (Y, UV).
++  uint32_t mOffsets[2] = {};
++  uint32_t mPitches[2] = {};
++  bool mBT601 = false;
++};
++
++// Presents video frames on X11 without compositing: VA-API video processing
++// (the GPU's video engine) scales and converts the frame into a window-sized
++// BGRX buffer, letterbox included, and the X Present extension shows that
++// buffer (DRI3 pixmap, vsync'ed, flipped to scanout when possible).
++class DirectVideoX11 {
++ public:
++  static UniquePtr<DirectVideoX11> Create(unsigned long aXWindow);
++  ~DirectVideoX11();
++
++  // Returns false if the frame was not presented; the caller then composites
++  // as usual.
++  bool Present(const DirectVideoFrame& aFrame, int aDstX, int aDstY, int aDstW,
++               int aDstH, int aWindowW, int aWindowH);
++
++  class Impl;
++
++ private:
++  explicit DirectVideoX11(UniquePtr<Impl> aImpl);
++  UniquePtr<Impl> mImpl;
++};
++
++}  // namespace mozilla::wr
++
++#endif
+--- /dev/null
++++ b/gfx/webrender_bindings/DirectVideoX11.cpp
+@@ -0,0 +1,615 @@
++/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Uses the system libva headers on purpose (not media/mozva): it needs
++// va_vpp.h and va_drm.h. Everything is loaded with dlopen at run time.
++#include "DirectVideoX11.h"
++
++#include <dirent.h>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <vector>
++
++#include <va/va.h>
++#include <va/va_drm.h>
++#include <va/va_drmcommon.h>
++#include <va/va_vpp.h>
++#include <xcb/xcb.h>
++#include <xcb/dri3.h>
++#include <xcb/present.h>
++
++#include <stdio.h>
++
++namespace mozilla::wr {
++
++#define DV_LOG(...)                                   \
++  do {                                                \
++    static int sDvLogged = 0;                         \
++    if (sDvLogged++ < 3) fprintf(stderr, __VA_ARGS__);  \
++  } while (0)
++
++class DirectVideoX11::Impl {
++ public:
++  ~Impl() { Shutdown(); }
++
++  bool Init(unsigned long aXWindow) {
++    mWindow = (xcb_window_t)aXWindow;
++    if (!LoadLibs()) {
++      return false;
++    }
++    mConn = x_connect(nullptr, nullptr);
++    if (!mConn || x_connection_has_error(mConn)) {
++      DV_LOG("DirectVideoX11: xcb_connect failed\n");
++      return false;
++    }
++    // DRI3 >= 1.2 (modifiers) and Present.
++    xcb_dri3_query_version_reply_t* dv = x_dri3_query_version_reply(
++        mConn, x_dri3_query_version(mConn, 1, 2), nullptr);
++    bool dri3ok = dv && (dv->major_version > 1 ||
++                         (dv->major_version == 1 && dv->minor_version >= 2));
++    free(dv);
++    xcb_present_query_version_reply_t* pv = x_present_query_version_reply(
++        mConn, x_present_query_version(mConn, 1, 0), nullptr);
++    bool presentOk = pv != nullptr;
++    free(pv);
++    if (!dri3ok || !presentOk) {
++      DV_LOG("DirectVideoX11: DRI3 1.2 / Present missing\n");
++      return false;
++    }
++    // Present needs pixmaps of the window's depth (GTK may use a 32-bit visual).
++    xcb_get_geometry_reply_t* geo =
++        x_get_geometry_reply(mConn, x_get_geometry(mConn, mWindow), nullptr);
++    if (!geo || (geo->depth != 24 && geo->depth != 32)) {
++      DV_LOG("DirectVideoX11: unsupported window depth\n");
++      free(geo);
++      return false;
++    }
++    mDepth = geo->depth;
++    free(geo);
++    // Open the DRM device X uses for this screen, so VA and X agree.
++    xcb_screen_t* screen = x_setup_roots_iterator(x_get_setup(mConn)).data;
++    xcb_dri3_open_reply_t* open =
++        x_dri3_open_reply(mConn, x_dri3_open(mConn, screen->root, 0), nullptr);
++    if (!open) {
++      DV_LOG("DirectVideoX11: DRI3Open failed\n");
++      return false;
++    }
++    int dri3Fd = x_dri3_open_reply_fds(mConn, open)[0];
++    free(open);
++    // DRI3Open hands out the primary node; VA wants the matching render node.
++    mDrmFd = OpenRenderNode(dri3Fd);
++    close(dri3Fd);
++    if (mDrmFd < 0) {
++      DV_LOG("DirectVideoX11: no render node\n");
++      return false;
++    }
++    VADisplay dpy = va_GetDisplayDRM(mDrmFd);
++    int major = 0, minor = 0;
++    if (!dpy || va_Initialize(dpy, &major, &minor) != VA_STATUS_SUCCESS) {
++      DV_LOG("DirectVideoX11: vaInitialize failed\n");
++      if (dpy) {
++        va_Terminate(dpy);
++      }
++      return false;
++    }
++    mDpy = dpy;
++    if (va_CreateConfig(mDpy, VAProfileNone, VAEntrypointVideoProc, nullptr, 0,
++                        &mConfig) != VA_STATUS_SUCCESS) {
++      DV_LOG("DirectVideoX11: no VA video processing\n");
++      return false;
++    }
++    mEventId = x_generate_id(mConn);
++    x_present_select_input(mConn, mEventId, mWindow,
++                           XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY |
++                               XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY);
++    mSpecial = x_register_for_special_xge(mConn, mPresentExt, mEventId,
++                                          &mStamp);
++    x_flush(mConn);
++    return mSpecial != nullptr;
++  }
++
++  bool Present(const DirectVideoFrame& aFrame, int aDstX, int aDstY, int aDstW,
++               int aDstH, int aWindowW, int aWindowH) {
++    if (aWindowW <= 0 || aWindowH <= 0 || aDstW <= 0 || aDstH <= 0) {
++      return false;
++    }
++    if (aWindowW != mOutW || aWindowH != mOutH) {
++      if (!CreateOutputs(aWindowW, aWindowH)) {
++        return false;
++      }
++    }
++    ProcessEvents();
++    Output* out = nullptr;
++    for (auto& o : mOutputs) {
++      if (!o.mBusy) {
++        out = &o;
++        break;
++      }
++    }
++    if (!out) {
++      DV_LOG("DirectVideoX11: all buffers busy\n");
++      return false;  // All buffers still on screen / queued.
++    }
++    VASurfaceID in = GetInputSurface(aFrame);
++    if (in == VA_INVALID_SURFACE) {
++      return false;
++    }
++
++    VARectangle src = {0, 0, (uint16_t)aFrame.mWidth, (uint16_t)aFrame.mHeight};
++    VARectangle dst = {(int16_t)aDstX, (int16_t)aDstY, (uint16_t)aDstW,
++                       (uint16_t)aDstH};
++    VAProcPipelineParameterBuffer p;
++    memset(&p, 0, sizeof(p));
++    p.surface = in;
++    p.surface_region = &src;
++    p.output_region = &dst;
++    p.output_background_color = 0xff000000;  // Letterbox: opaque black.
++    p.surface_color_standard =
++        aFrame.mBT601 ? VAProcColorStandardBT601 : VAProcColorStandardBT709;
++    p.output_color_standard = VAProcColorStandardBT709;
++    p.input_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
++    p.output_color_properties.color_range = VA_SOURCE_RANGE_FULL;
++    VABufferID buf = VA_INVALID_ID;
++    if (va_CreateBuffer(mDpy, mContext, VAProcPipelineParameterBufferType,
++                        sizeof(p), 1, &p, &buf) != VA_STATUS_SUCCESS) {
++      DV_LOG("DirectVideoX11: vaCreateBuffer failed\n");
++      return false;
++    }
++    VAStatus st = va_BeginPicture(mDpy, mContext, out->mSurface);
++    if (st == VA_STATUS_SUCCESS) {
++      st = va_RenderPicture(mDpy, mContext, &buf, 1);
++      VAStatus st2 = va_EndPicture(mDpy, mContext);
++      if (st == VA_STATUS_SUCCESS) {
++        st = st2;
++      }
++    }
++    va_DestroyBuffer(mDpy, buf);
++    if (st != VA_STATUS_SUCCESS) {
++      DV_LOG("DirectVideoX11: VPP failed %d\n", st);
++      return false;
++    }
++    // No CPU wait: the X server / kernel wait for the video engine through
++    // the dmabuf's implicit fence before scanning the buffer out.
++    if (mSerial < 3) {
++      // Check the first presents synchronously to catch setup errors.
++      xcb_void_cookie_t pc = x_present_pixmap_checked(
++          mConn, mWindow, out->mPixmap, ++mSerial, 0, 0, 0, 0, 0, 0, 0,
++          XCB_PRESENT_OPTION_NONE, 0, 0, 0, 0, nullptr);
++      if (xcb_generic_error_t* err = x_request_check(mConn, pc)) {
++        fprintf(stderr, "DirectVideoX11: PresentPixmap error %d major %d minor %d\n",
++                err->error_code, err->major_code, err->minor_code);
++        free(err);
++        return false;
++      }
++    } else {
++      x_present_pixmap(mConn, mWindow, out->mPixmap, ++mSerial, 0, 0, 0, 0, 0, 0,
++                       0, XCB_PRESENT_OPTION_NONE, 0, 0, 0, 0, nullptr);
++    }
++    x_flush(mConn);
++    out->mBusy = true;
++    return true;
++  }
++
++ private:
++  struct Output {
++    VASurfaceID mSurface = VA_INVALID_SURFACE;
++    xcb_pixmap_t mPixmap = 0;
++    bool mBusy = false;
++  };
++  struct Input {
++    uint32_t mPID, mUID, mW, mH;
++    VASurfaceID mSurface;
++    double mLastUse;
++  };
++
++  static int OpenRenderNode(int aDrmFd) {
++    struct stat st;
++    if (fstat(aDrmFd, &st) == 0 && S_ISCHR(st.st_mode)) {
++      char path[96];
++      snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device/drm",
++               major(st.st_rdev), minor(st.st_rdev));
++      if (DIR* dir = opendir(path)) {
++        while (struct dirent* e = readdir(dir)) {
++          if (strncmp(e->d_name, "renderD", 7) == 0) {
++            char node[64];
++            snprintf(node, sizeof(node), "/dev/dri/%s", e->d_name);
++            closedir(dir);
++            return open(node, O_RDWR | O_CLOEXEC);
++          }
++        }
++        closedir(dir);
++      }
++    }
++    return open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++  }
++
++  static double Now() {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec + ts.tv_nsec / 1e9;
++  }
++
++  void ProcessEvents() {
++    // xcb_poll_for_special_event() only returns events already queued; it
++    // doesn't read the socket. Reading through xcb_poll_for_event() sorts the
++    // Present events into the special queue (no ordinary events are selected
++    // on this connection, anything else is dropped).
++    while (xcb_generic_event_t* ev = x_poll_for_event(mConn)) {
++      free(ev);
++    }
++    while (xcb_generic_event_t* ev = x_poll_for_special_event(mConn, mSpecial)) {
++      auto* ge = reinterpret_cast<xcb_present_generic_event_t*>(ev);
++      if (ge->evtype == XCB_PRESENT_EVENT_COMPLETE_NOTIFY) {
++        auto* c = reinterpret_cast<xcb_present_complete_notify_event_t*>(ev);
++        if (c->mode < 4) {
++          mModeCount[c->mode]++;
++        }
++        if (getenv("MOZ_DBG_VSYNC") && ++mCompleteCount % 240 == 0) {
++          fprintf(stderr, "DBGPRESENT copy=%u flip=%u skip=%u suboptimal=%u\n",
++                  mModeCount[0], mModeCount[1], mModeCount[2], mModeCount[3]);
++        }
++      }
++      if (ge->evtype == XCB_PRESENT_EVENT_IDLE_NOTIFY) {
++        auto* idle = reinterpret_cast<xcb_present_idle_notify_event_t*>(ev);
++        for (auto& o : mOutputs) {
++          if (o.mPixmap == idle->pixmap) {
++            o.mBusy = false;
++          }
++        }
++      }
++      free(ev);
++    }
++  }
++
++  void DestroyOutputs() {
++    for (auto& o : mOutputs) {
++      if (o.mPixmap) {
++        x_free_pixmap(mConn, o.mPixmap);
++      }
++      if (o.mSurface != VA_INVALID_SURFACE) {
++        va_DestroySurfaces(mDpy, &o.mSurface, 1);
++      }
++    }
++    mOutputs.clear();
++    if (mContext != VA_INVALID_ID) {
++      va_DestroyContext(mDpy, mContext);
++      mContext = VA_INVALID_ID;
++    }
++    mOutW = mOutH = 0;
++  }
++
++  bool CreateOutputs(int aW, int aH) {
++    DestroyOutputs();
++    if (va_CreateContext(mDpy, mConfig, aW, aH, VA_PROGRESSIVE, nullptr, 0,
++                         &mContext) != VA_STATUS_SUCCESS) {
++      DV_LOG("DirectVideoX11: vaCreateContext failed\n");
++      return false;
++    }
++    for (int i = 0; i < 4; i++) {
++      Output o;
++      // Ask for layouts the display engine can scan out (no compression),
++      // so that X can flip the buffer instead of copying it.
++      static uint64_t sScanoutMods[] = {
++          (1ULL << 56) | 2 /* I915_FORMAT_MOD_Y_TILED */,
++          (1ULL << 56) | 1 /* I915_FORMAT_MOD_X_TILED */,
++          0 /* DRM_FORMAT_MOD_LINEAR */};
++      VADRMFormatModifierList modList = {};
++      modList.num_modifiers = 3;
++      modList.modifiers = sScanoutMods;
++      VASurfaceAttrib attribs[3] = {};
++      attribs[2].type = VASurfaceAttribDRMFormatModifiers;
++      attribs[2].flags = VA_SURFACE_ATTRIB_SETTABLE;
++      attribs[2].value.type = VAGenericValueTypePointer;
++      attribs[2].value.value.p = &modList;
++      attribs[0].type = VASurfaceAttribPixelFormat;
++      attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
++      attribs[0].value.type = VAGenericValueTypeInteger;
++      // Depth 32 windows get BGRA so that alpha is defined (opaque).
++      attribs[0].value.value.i = mDepth == 32 ? VA_FOURCC_BGRA : VA_FOURCC_BGRX;
++      attribs[1].type = VASurfaceAttribUsageHint;
++      attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
++      attribs[1].value.type = VAGenericValueTypeInteger;
++      attribs[1].value.value.i = VA_SURFACE_ATTRIB_USAGE_HINT_VPP_WRITE |
++                                 VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT;
++      if (va_CreateSurfaces(mDpy, VA_RT_FORMAT_RGB32, aW, aH, &o.mSurface, 1,
++                            attribs, 3) != VA_STATUS_SUCCESS &&
++          va_CreateSurfaces(mDpy, VA_RT_FORMAT_RGB32, aW, aH, &o.mSurface, 1,
++                            attribs, 2) != VA_STATUS_SUCCESS) {
++        DV_LOG("DirectVideoX11: output surface failed\n");
++        return false;
++      }
++      VADRMPRIMESurfaceDescriptor d;
++      memset(&d, 0, sizeof(d));
++      if (va_ExportSurfaceHandle(mDpy, o.mSurface,
++                                 VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++                                 VA_EXPORT_SURFACE_READ_ONLY |
++                                     VA_EXPORT_SURFACE_COMPOSED_LAYERS,
++                                 &d) != VA_STATUS_SUCCESS ||
++          d.num_layers != 1 || d.layers[0].num_planes != 1) {
++        DV_LOG("DirectVideoX11: export failed\n");
++        va_DestroySurfaces(mDpy, &o.mSurface, 1);
++        return false;
++      }
++      int objIdx = d.layers[0].object_index[0];
++      if (i == 0) {
++        fprintf(stderr, "DirectVideoX11: output %dx%d depth %d modifier %llx\n",
++                aW, aH, mDepth,
++                (unsigned long long)d.objects[objIdx].drm_format_modifier);
++      }
++      int32_t fd = d.objects[objIdx].fd;
++      for (uint32_t k = 0; k < d.num_objects; k++) {
++        if ((int)k != objIdx) {
++          close(d.objects[k].fd);
++        }
++      }
++      o.mPixmap = x_generate_id(mConn);
++      // xcb takes ownership of fd.
++      xcb_void_cookie_t c = x_dri3_pixmap_from_buffers_checked(
++          mConn, o.mPixmap, mWindow, 1, aW, aH, d.layers[0].pitch[0],
++          d.layers[0].offset[0], 0, 0, 0, 0, 0, 0, mDepth, 32,
++          d.objects[objIdx].drm_format_modifier, &fd);
++      xcb_generic_error_t* err = x_request_check(mConn, c);
++      if (err) {
++        DV_LOG("DirectVideoX11: PixmapFromBuffers failed (mod %llx)\n",
++               (unsigned long long)d.objects[objIdx].drm_format_modifier);
++        free(err);
++        va_DestroySurfaces(mDpy, &o.mSurface, 1);
++        return false;
++      }
++      mOutputs.push_back(o);
++    }
++    mOutW = aW;
++    mOutH = aH;
++    return true;
++  }
++
++  VASurfaceID GetInputSurface(const DirectVideoFrame& f) {
++    const double now = Now();
++    for (size_t i = 0; i < mInputs.size();) {
++      Input& e = mInputs[i];
++      if (e.mPID == f.mPID && e.mUID == f.mUID && e.mW == f.mAlignedWidth &&
++          e.mH == f.mAlignedHeight) {
++        e.mLastUse = now;
++        return e.mSurface;
++      }
++      if (now - e.mLastUse > 3.0) {
++        va_DestroySurfaces(mDpy, &e.mSurface, 1);
++        mInputs.erase(mInputs.begin() + i);
++      } else {
++        i++;
++      }
++    }
++    if (!f.mPID || !f.mUID || f.mNumObjects < 1 || f.mNumObjects > 2) {
++      return VA_INVALID_SURFACE;
++    }
++    VADRMPRIMESurfaceDescriptor d;
++    memset(&d, 0, sizeof(d));
++    d.fourcc = VA_FOURCC_NV12;
++    d.width = f.mAlignedWidth;
++    d.height = f.mAlignedHeight;
++    d.num_objects = f.mNumObjects;
++    for (uint32_t i = 0; i < f.mNumObjects; i++) {
++      d.objects[i].fd = f.mFds[i];
++      d.objects[i].size = f.mSizes[i];
++      d.objects[i].drm_format_modifier = f.mModifiers[i];
++    }
++    d.num_layers = 2;
++    const uint32_t fmt[2] = {0x20203852 /* R8 */, 0x38385247 /* GR88 */};
++    for (int i = 0; i < 2; i++) {
++      d.layers[i].drm_format = fmt[i];
++      d.layers[i].num_planes = 1;
++      d.layers[i].object_index[0] = f.mObjectIndex[i];
++      d.layers[i].offset[0] = f.mOffsets[i];
++      d.layers[i].pitch[0] = f.mPitches[i];
++    }
++    VASurfaceAttrib attribs[2] = {};
++    attribs[0].type = VASurfaceAttribMemoryType;
++    attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
++    attribs[0].value.type = VAGenericValueTypeInteger;
++    attribs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
++    attribs[1].type = VASurfaceAttribExternalBufferDescriptor;
++    attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
++    attribs[1].value.type = VAGenericValueTypePointer;
++    attribs[1].value.value.p = &d;
++    VASurfaceID s = VA_INVALID_SURFACE;
++    VAStatus st = va_CreateSurfaces(mDpy, VA_RT_FORMAT_YUV420, d.width,
++                                    d.height, &s, 1, attribs, 2);
++    if (st != VA_STATUS_SUCCESS) {
++      DV_LOG("DirectVideoX11: input import failed %d\n", st);
++      return VA_INVALID_SURFACE;
++    }
++    if (mInputs.size() >= 32) {
++      va_DestroySurfaces(mDpy, &mInputs[0].mSurface, 1);
++      mInputs.erase(mInputs.begin());
++    }
++    mInputs.push_back(Input{f.mPID, f.mUID, f.mAlignedWidth, f.mAlignedHeight,
++                            s, now});
++    return s;
++  }
++
++  void Shutdown() {
++    if (mDpy) {
++      for (auto& e : mInputs) {
++        va_DestroySurfaces(mDpy, &e.mSurface, 1);
++      }
++      mInputs.clear();
++      DestroyOutputs();
++      if (mConfig != VA_INVALID_ID) {
++        va_DestroyConfig(mDpy, mConfig);
++      }
++      va_Terminate(mDpy);
++      mDpy = nullptr;
++    }
++    if (mConn) {
++      if (mSpecial) {
++        x_unregister_for_special_event(mConn, mSpecial);
++      }
++      x_disconnect(mConn);
++      mConn = nullptr;
++    }
++    if (mDrmFd >= 0) {
++      close(mDrmFd);
++      mDrmFd = -1;
++    }
++  }
++
++  bool LoadLibs() {
++    void* va = dlopen("libva.so.2", RTLD_NOW | RTLD_LOCAL);
++    void* vadrm = dlopen("libva-drm.so.2", RTLD_NOW | RTLD_LOCAL);
++    void* xcb = dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL);
++    void* dri3 = dlopen("libxcb-dri3.so.0", RTLD_NOW | RTLD_LOCAL);
++    void* present = dlopen("libxcb-present.so.0", RTLD_NOW | RTLD_LOCAL);
++    if (!va || !vadrm || !xcb || !dri3 || !present) {
++      DV_LOG("DirectVideoX11: missing libva/libva-drm/libxcb-dri3/present\n");
++      return false;
++    }
++#define LOAD(lib, var, sym)                         \
++  var = (decltype(var))dlsym(lib, #sym);            \
++  if (!var) {                                       \
++    DV_LOG("DirectVideoX11: missing %s\n", #sym);   \
++    return false;                                   \
++  }
++    LOAD(va, va_Initialize, vaInitialize);
++    LOAD(va, va_Terminate, vaTerminate);
++    LOAD(va, va_CreateConfig, vaCreateConfig);
++    LOAD(va, va_DestroyConfig, vaDestroyConfig);
++    LOAD(va, va_CreateContext, vaCreateContext);
++    LOAD(va, va_DestroyContext, vaDestroyContext);
++    LOAD(va, va_CreateSurfaces, vaCreateSurfaces);
++    LOAD(va, va_DestroySurfaces, vaDestroySurfaces);
++    LOAD(va, va_CreateBuffer, vaCreateBuffer);
++    LOAD(va, va_DestroyBuffer, vaDestroyBuffer);
++    LOAD(va, va_BeginPicture, vaBeginPicture);
++    LOAD(va, va_RenderPicture, vaRenderPicture);
++    LOAD(va, va_EndPicture, vaEndPicture);
++    LOAD(va, va_ExportSurfaceHandle, vaExportSurfaceHandle);
++    LOAD(vadrm, va_GetDisplayDRM, vaGetDisplayDRM);
++    LOAD(xcb, x_connect, xcb_connect);
++    LOAD(xcb, x_disconnect, xcb_disconnect);
++    LOAD(xcb, x_connection_has_error, xcb_connection_has_error);
++    LOAD(xcb, x_flush, xcb_flush);
++    LOAD(xcb, x_generate_id, xcb_generate_id);
++    LOAD(xcb, x_get_setup, xcb_get_setup);
++    LOAD(xcb, x_setup_roots_iterator, xcb_setup_roots_iterator);
++    LOAD(xcb, x_free_pixmap, xcb_free_pixmap);
++    LOAD(xcb, x_get_geometry, xcb_get_geometry);
++    LOAD(xcb, x_get_geometry_reply, xcb_get_geometry_reply);
++    LOAD(xcb, x_request_check, xcb_request_check);
++    LOAD(xcb, x_register_for_special_xge, xcb_register_for_special_xge);
++    LOAD(xcb, x_unregister_for_special_event, xcb_unregister_for_special_event);
++    LOAD(xcb, x_poll_for_special_event, xcb_poll_for_special_event);
++    LOAD(xcb, x_poll_for_event, xcb_poll_for_event);
++    LOAD(dri3, x_dri3_query_version, xcb_dri3_query_version);
++    LOAD(dri3, x_dri3_query_version_reply, xcb_dri3_query_version_reply);
++    LOAD(dri3, x_dri3_open, xcb_dri3_open);
++    LOAD(dri3, x_dri3_open_reply, xcb_dri3_open_reply);
++    LOAD(dri3, x_dri3_open_reply_fds, xcb_dri3_open_reply_fds);
++    LOAD(dri3, x_dri3_pixmap_from_buffers_checked,
++         xcb_dri3_pixmap_from_buffers_checked);
++    LOAD(present, x_present_query_version, xcb_present_query_version);
++    LOAD(present, x_present_query_version_reply,
++         xcb_present_query_version_reply);
++    LOAD(present, x_present_select_input, xcb_present_select_input);
++    LOAD(present, x_present_pixmap, xcb_present_pixmap);
++    LOAD(present, x_present_pixmap_checked, xcb_present_pixmap_checked);
++    LOAD(present, mPresentExt, xcb_present_id);
++#undef LOAD
++    return true;
++  }
++
++  // Function pointers, typed from the system headers.
++  decltype(&vaInitialize) va_Initialize = nullptr;
++  decltype(&vaTerminate) va_Terminate = nullptr;
++  decltype(&vaCreateConfig) va_CreateConfig = nullptr;
++  decltype(&vaDestroyConfig) va_DestroyConfig = nullptr;
++  decltype(&vaCreateContext) va_CreateContext = nullptr;
++  decltype(&vaDestroyContext) va_DestroyContext = nullptr;
++  decltype(&vaCreateSurfaces) va_CreateSurfaces = nullptr;
++  decltype(&vaDestroySurfaces) va_DestroySurfaces = nullptr;
++  decltype(&vaCreateBuffer) va_CreateBuffer = nullptr;
++  decltype(&vaDestroyBuffer) va_DestroyBuffer = nullptr;
++  decltype(&vaBeginPicture) va_BeginPicture = nullptr;
++  decltype(&vaRenderPicture) va_RenderPicture = nullptr;
++  decltype(&vaEndPicture) va_EndPicture = nullptr;
++  decltype(&vaExportSurfaceHandle) va_ExportSurfaceHandle = nullptr;
++  decltype(&vaGetDisplayDRM) va_GetDisplayDRM = nullptr;
++  decltype(&xcb_connect) x_connect = nullptr;
++  decltype(&xcb_disconnect) x_disconnect = nullptr;
++  decltype(&xcb_connection_has_error) x_connection_has_error = nullptr;
++  decltype(&xcb_flush) x_flush = nullptr;
++  decltype(&xcb_generate_id) x_generate_id = nullptr;
++  decltype(&xcb_get_setup) x_get_setup = nullptr;
++  decltype(&xcb_setup_roots_iterator) x_setup_roots_iterator = nullptr;
++  decltype(&xcb_free_pixmap) x_free_pixmap = nullptr;
++  decltype(&xcb_get_geometry) x_get_geometry = nullptr;
++  decltype(&xcb_get_geometry_reply) x_get_geometry_reply = nullptr;
++  decltype(&xcb_request_check) x_request_check = nullptr;
++  decltype(&xcb_register_for_special_xge) x_register_for_special_xge = nullptr;
++  decltype(&xcb_unregister_for_special_event) x_unregister_for_special_event =
++      nullptr;
++  decltype(&xcb_poll_for_special_event) x_poll_for_special_event = nullptr;
++  decltype(&xcb_poll_for_event) x_poll_for_event = nullptr;
++  decltype(&xcb_dri3_query_version) x_dri3_query_version = nullptr;
++  decltype(&xcb_dri3_query_version_reply) x_dri3_query_version_reply = nullptr;
++  decltype(&xcb_dri3_open) x_dri3_open = nullptr;
++  decltype(&xcb_dri3_open_reply) x_dri3_open_reply = nullptr;
++  decltype(&xcb_dri3_open_reply_fds) x_dri3_open_reply_fds = nullptr;
++  decltype(&xcb_dri3_pixmap_from_buffers_checked)
++      x_dri3_pixmap_from_buffers_checked = nullptr;
++  decltype(&xcb_present_query_version) x_present_query_version = nullptr;
++  decltype(&xcb_present_query_version_reply) x_present_query_version_reply =
++      nullptr;
++  decltype(&xcb_present_select_input) x_present_select_input = nullptr;
++  decltype(&xcb_present_pixmap) x_present_pixmap = nullptr;
++  decltype(&xcb_present_pixmap_checked) x_present_pixmap_checked = nullptr;
++  xcb_extension_t* mPresentExt = nullptr;
++
++  xcb_connection_t* mConn = nullptr;
++  xcb_window_t mWindow = 0;
++  xcb_special_event_t* mSpecial = nullptr;
++  uint32_t mStamp = 0;
++  uint32_t mEventId = 0;
++  uint32_t mSerial = 0;
++  int mDrmFd = -1;
++  uint8_t mDepth = 24;
++  uint32_t mModeCount[4] = {};
++  uint32_t mCompleteCount = 0;
++  VADisplay mDpy = nullptr;
++  VAConfigID mConfig = VA_INVALID_ID;
++  VAContextID mContext = VA_INVALID_ID;
++  int mOutW = 0;
++  int mOutH = 0;
++  std::vector<Output> mOutputs;
++  std::vector<Input> mInputs;
++};
++
++/* static */
++UniquePtr<DirectVideoX11> DirectVideoX11::Create(unsigned long aXWindow) {
++  auto impl = MakeUnique<Impl>();
++  if (!impl->Init(aXWindow)) {
++    return nullptr;
++  }
++  return UniquePtr<DirectVideoX11>(new DirectVideoX11(std::move(impl)));
++}
++
++DirectVideoX11::DirectVideoX11(UniquePtr<Impl> aImpl)
++    : mImpl(std::move(aImpl)) {}
++
++DirectVideoX11::~DirectVideoX11() = default;
++
++bool DirectVideoX11::Present(const DirectVideoFrame& aFrame, int aDstX,
++                             int aDstY, int aDstW, int aDstH, int aWindowW,
++                             int aWindowH) {
++  return mImpl->Present(aFrame, aDstX, aDstY, aDstW, aDstH, aWindowW,
++                        aWindowH);
++}
++
++}  // namespace mozilla::wr
