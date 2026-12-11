@@ -2,6 +2,8 @@
 
 My lab for the HP Victus 16 (i7-14650HX + RTX 4070 Max-Q, Gentoo/OpenRC, CachyOS kernel built with Clang). This holds everything I've done to the machine itself, not the software on it: BIOS unlock, undervolt, power limits, fans, custom kernel builds, and service files.
 
+Since November 2026 it also holds a second machine: a **ThinkPad T480** (i5-8350U, Alpine Linux, vxwm) tuned for battery life — undervolt, a power daemon, custom kernels, idle wakeups, patched Firefox for video, panel/battery/fan/disk hardware work. That part lives entirely in [`thinkpad-tuning/`](thinkpad-tuning/README.md) on `main` (no separate branch) and has its own README; the rest of this file is about the Victus.
+
 This isn't one project but an archive of experiments with conclusions. I keep it in git to see what changed and why. The journal in `victus-tuning/docs/journal.md` (29 sessions, Jul 24 – Aug 1 2026) remains the primary source. This README compresses it and points to where things live.
 
 > ⚠️ **Every numeric value here (undervolt, PL, fan curves, BIOS offsets) is for my silicon: i7-14650HX, HP board 8C99, BIOS F.15.** Every die has its own stability margin, and on a different board the MSR/NVRAM offsets mean something else. Don't carry these over as a recommendation. A mistake can silently corrupt data or leave the laptop unbootable. Scripts that write to MSR, sysfs, or EFI refuse to run on a different board on their own (`victus-tuning/scripts/board-guard.sh`, exit code 64).
@@ -18,6 +20,8 @@ system-lab/
 ├── Makefile               make db | queries | check
 ├── stack/                 data stack: build_db.py + queries.sql
 ├── data/lab.db             SQLite, derived; local only, built by `make db`
+├── thinkpad-tuning/       ThinkPad T480 battery work (own README): undervolt, powerd, kernels, wakeups,
+│                          Firefox video patches, qimgv, panel/battery/fan/disk notes, config snapshots
 ├── victus-tuning/         BIOS unlock, undervolt, RAPL, fans
 │   ├── docs/              journal.md, SYSTEM-REFERENCE.md, ROLLBACK.txt
 │   ├── scripts/           18 test/diagnostic/build/BIOS-analysis scripts

@@ -129,6 +129,59 @@ Machine is now booted with Limine (not GRUB), custom kernel, and Firefox 160 bui
 - Measure the EQ1 panel (EDID, DPCD PSR caps, idle power) and the new batteries' real capacity after install.
 - Left USB-C port has broken pins: socket replacement on the system board (no separate USB board on the T480).
 
+## Also found during the December rounds (not covered above)
+
+### Boot: default runlevel 9.5 s → 2.4 s
+
+- `hwdrivers` replaced by a parallel version that runs in the background; Wi-Fi, Bluetooth, ALSA and wpa_cli start from `local.d` once it is done.
+- udev starts late from `local.d` (full udev early in boot broke input and Wi-Fi → the box looked frozen). zram from `local.d` too; `loadkmap` dropped (US is the kernel default); `hwclock` without `clock_hctosys`.
+- Limine timeout 1 s; kernel `t480n` without initramfs (SATA/NVMe/ext4 built in, `root=PARTUUID=`). A new disk needs the same PARTUUID or a cmdline edit.
+
+### Video and audio
+
+- 1080p YouTube fullscreen, muted, energy-counter averages before the Firefox patches: Firefox 5.4 W, mpv default 6.3 W, mpv `profile=fast` + x11egl 4.47 W, **mpv `vo=vaapi` 3.75 W** (idle 3.43 W).
+- Tearing on plain X11 (modesetting DDX has no TearFree): Firefox `gfx.swap-interval.egl=true`.
+- Internal speakers physically removed. Analog output = headphone jack only, via an ACP profile with headphone paths only + a WirePlumber rule. With nothing plugged in the default sink is `auto_null`; power numbers taken before 12-02 included the speaker path.
+
+### Wi-Fi
+
+- The laptop had picked 2.4 GHz at ~2 Mbit/s. Same SSID on 5 GHz pinned with `bssid_hint` in `wpa_supplicant.conf`.
+
+### Measuring
+
+- Whole-laptop power: `energy_now` deltas over ≥ 3 min. `power_now` lags and the counter steps in 10 mWh.
+- `cpuidle.governor=menu` reaches C8/C10; `teo` stays in C1E–C6 (only ~0.2 W difference at idle, but worse with the screen off).
+- Wakeups: per-task context-switch deltas from `/proc/*/task/*/status` + `/proc/interrupts` deltas over 60 s.
+
+### Tested, no gain
+
+- Removing the I219 Ethernet controller (psys 0.80 vs 0.78 W). TPM off in the BIOS. `GOMAXPROCS=2`, one connection, local discovery off for Syncthing.
+
+### Idle wakeups, 12-06 round
+
+- Block-device event poll 2 s → 10 s (the SD reader poll woke usb-storage + xhci + kblockd ~5.5/s → ~1.1/s), THP `always` → `madvise`.
+- Bar: volume read only on demand or every 30th refresh, root window name set only when the text changed; the bar had no `XDG_RUNTIME_DIR`, so every refresh made a failed PipeWire connect plus RTKit D-Bus calls.
+- powerd: poll 10 s → 60 s aligned to the wall-clock minute, `SIGUSR1` = run now (acpid sends it on AC events).
+- homectl agent: clipboard watcher and monitor park when nobody is connected (2.1 → 0.3 wakeups/s).
+- Total idle wakeups 32.5 → ~15/s.
+
+### Syncthing (Media folder only, LAN only)
+
+- `scripts/syncthing-v2.1.0-idle.patch`: the TCP listener's accept loop used a 1 s deadline (~30 `accept4` EAGAIN/min) → close the listener from `context.AfterFunc` instead; the folder-summary 2 s pump runs only while folders are queued. Static build (`CGO_ENABLED=0`, `go run build.go -no-upgrade -version v2.1.0 build syncthing`).
+- Result: active seconds/min 49 → 34, syscalls/min 1080 → 673, context switches 2.47 → 2.08/s. No measurable power difference; it is about wakeups.
+
+### Batteries and charger
+
+- After the internal battery swap sysfs was empty: connector not fully seated (EC reports state 7, data not readable). After reseating the ACPI battery driver still needed one `unbind`/`bind` of `PNP0C0A:00`.
+- The internal pack charges at ~24 W; the new charger delivers ≥ 26 W total.
+
+### Traps
+
+- **Timer slack is per thread.** Resetting only the main PID left 2 s slack on inherited threads: Firefox at ~1 fps, stalled page loads. GUI apps started from a root ssh shell (no tty → 2 s slack) inherit it too.
+- `echo 1 > /sys/bus/pci/rescan` brings the Thunderbolt controller back, and powerd will not remove it again (it thinks the extras are already off).
+- dropbear has no sftp: copy with `ssh host 'cat > file' < file`, not scp. The address moves with DHCP: find the laptop by MAC (ping sweep + `ip neigh`).
+- bluetoothd died once (bar showed Bluetooth off); restarting the service fixed it.
+
 ## December 2026: third round (12-07 … 12-11)
 
 ### Panel: Innolux N140HCG-EQ1 installed
