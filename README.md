@@ -128,3 +128,51 @@ Machine is now booted with Limine (not GRUB), custom kernel, and Firefox 160 bui
 
 - Measure the EQ1 panel (EDID, DPCD PSR caps, idle power) and the new batteries' real capacity after install.
 - Left USB-C port has broken pins: socket replacement on the system board (no separate USB board on the T480).
+
+## December 2026: third round (12-07 … 12-11)
+
+### Panel: Innolux N140HCG-EQ1 installed
+
+- Installed 12-09 with 3D-printed PETG side brackets (the EQ1 has no screw tabs), taped to the panel and screwed to the lid. Laptop now 1633 g.
+- EDID: `CMN` `N140HCG-EQ1`, **one mode only: 1920×1080 @ 60 Hz**, no range descriptor, no VRR (`vrr_range` 0–0).
+- **No PSR**, no Panel Replay (`i915_edp_psr_status`: "Sink support: PSR = no"). `enable_psr=-1` (auto), so it is the panel, not the driver.
+- **48 Hz is back only with a patched EDID.** i915 accepts only EDID fixed modes on eDP: a custom xrandr mode fails with `Configure crtc failed`, and the debugfs `edid_override` is read too late (fixed modes are taken once at driver init). Fix:
+  - `config/lib_firmware_edid_eq1-48.bin` = the panel's EDID with the duplicate name descriptor replaced by a second detailed timing: same timings, pixel clock 111.02 MHz (2080 × 1112 × 48). Installed as `/lib/firmware/edid/eq1-48.bin`.
+  - Kernel `vmlinuz-t480e` = t480l + `CONFIG_DRM_LOAD_EDID_FIRMWARE=y` only (`kernel/t480e-vs-t480l.config.diff`; `Module.symvers` identical, so it shares t480l's modules).
+  - Last Limine entry "48Hz test": t480l cmdline + `drm.edid_firmware=eDP-1:edid/eq1-48.bin`. Default entry unchanged.
+  - Result: xrandr lists 48.00 and the panel shows a stable picture. Power A/B not done yet (the run was cut short by the disk failure below).
+- **Trap:** powerd still switches to 48 Hz on battery; on the default kernel the EQ1 has no 48 Hz mode, so that switch does nothing.
+- First reading, 1 min after boot, 1 % backlight, 60 Hz: 2.22 W (old panel at 48 Hz: ~2.1 W). Needs a settled re-measure.
+
+### Fan: what the T480 does without it (PTM7950 on the CPU)
+
+- Fan on, 15 W sustained: 68 °C at 3190 rpm. Stock EC curve starts the fan at ~64 °C.
+- **Fan forced off** (`thinkpad_acpi fan_control=1`, `level 0` + EC `watchdog 10` re-armed every 2 s, stop at 85 °C): the firmware holds the CPU at **70 °C** (TCC throttle) and the package settles at **~14 W after 15 min** (25 W for the first minute, 15 W at 10 min). It never got near 85 °C.
+- Gentle 7 W: 54 °C after 4.5 min, still rising slowly.
+- Takeaway: for light use the fan is off ~99 % of the time anyway; passive is fine up to ~14 W sustained with throttling at 70 °C.
+- Unplugging the fan gives a "Fan error" at POST (Esc continues). It is in the BIOS; the alternative is to leave it plugged and hold it at `level 0` from powerd with the EC watchdog as a safety net.
+
+### Suspend from the bar menu
+
+- New rofi power menu (`powermenu`, opened from the bar's control menu): Auto / Save / Normal (powerd modes, ● marks the active one), Suspend, Reboot, Shut down (Yes/Cancel). Control menu got smaller and borderless.
+- **Trap: doas uses the last matching rule.** `permit nopass :wheel cmd /usr/share/acpid/suspend` in `/etc/doas.conf` was overridden by `permit persist … :wheel` in `/etc/doas.d/20-wheel.conf`, so Suspend asked for a password with no terminal to type it in and silently did nothing. Reboot/poweroff worked only because their files sort after `20-wheel.conf`. Fix: `config/etc_doas.d_zz-suspend.conf`.
+- S3 itself works (3/3 successful, a 7-minute lid sleep timed by boottime minus monotonic clock). After resume the USB card reader (0bda:0316) fails with `xHC error in resume` / `-107`; harmless.
+
+### Disk: Kingston A400 240 GB dropping out
+
+- Symptom since the laptop arrived (also under Windows 11): the system suddenly cannot read the disk — commands fail with I/O errors, sshd rejects keys (cannot read `authorized_keys`), what is already in RAM keeps drawing.
+- SMART: 12,528 h, 24.8 TB host writes / 35.6 TB NAND writes (A400 240 GB is rated 80 TBW), life left reported as 17 (normalized) vs 83 (raw), 1 reported uncorrectable read, 1 reallocation, 13 bad blocks, **3 CRC errors** (attribute 218), 272 unsafe shutdowns, empty error log.
+- Reading: few bad blocks and only one uncorrectable read do not look like dying NAND; the CRC errors point at the **SATA flex cable / connectors**, or at the DRAM-less A400 itself stalling. Not settled.
+- Full file backup taken over ssh (busybox tar → zstd, 18 GB used, 0 read errors).
+- Plan: **WD SN740 256 GB 2242 NVMe in the free WWAN slot** (the Wi-Fi card is 2230 in its own slot). The 2.5" bay's SATA cable cannot carry NVMe; a 2280 there needs the separate NVMe cable + bracket. Expected about −0.15 W and −60 g with the A400, caddy and cable removed.
+
+### Wakeups while playing music over Bluetooth
+
+- 60 s sample with a TUI music player in st: ~3170 task wakeups/s and ~2840 interrupts/s while the player window was drawing (Xorg GPU thread ~1240/s, i915 IRQs ~625/s).
+- Player window not drawing: ~1130 wakeups/s, ~1255 IRQs/s. What remains is the audio path: PipeWire data loop ~386/s, the player's cpal ALSA threads 2 × ~97/s, Bluetooth USB IRQs ~97/s + hci0 worker ~59/s. Larger audio buffers in the player are the lever.
+
+### Still open (third round)
+
+- Power A/B of 60 Hz vs 48 Hz on the EQ1 (t480e), then decide whether t480e becomes the default; make powerd skip 48 Hz when the mode does not exist.
+- SN740: check SMART and APST, move the system over, measure idle.
+- Fan-less boot: avoid the BIOS "Fan error" or keep the fan plugged and parked by powerd.
