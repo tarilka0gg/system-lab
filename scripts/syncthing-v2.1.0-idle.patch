@@ -1,0 +1,109 @@
+diff --git a/lib/connections/tcp_listen.go b/lib/connections/tcp_listen.go
+index dfdf4ff..997c881 100644
+--- a/lib/connections/tcp_listen.go
++++ b/lib/connections/tcp_listen.go
+@@ -113,8 +113,12 @@ func (t *tcpListener) serve(ctx context.Context) error {
+ 	// :(, but what can you do.
+ 	tcpListener := listener.(*net.TCPListener)
+ 
++	// Block in Accept instead of waking every second to check ctx: closing
++	// the listener on cancel unblocks Accept, and the ctx check below returns.
++	stopClose := context.AfterFunc(ctx, func() { _ = tcpListener.Close() })
++	defer stopClose()
++
+ 	for {
+-		_ = tcpListener.SetDeadline(time.Now().Add(time.Second))
+ 		conn, err := tcpListener.Accept()
+ 		select {
+ 		case <-ctx.Done():
+diff --git a/lib/model/folder_summary.go b/lib/model/folder_summary.go
+index 40772ae..62c5685 100644
+--- a/lib/model/folder_summary.go
++++ b/lib/model/folder_summary.go
+@@ -40,6 +40,8 @@ type folderSummaryService struct {
+ 	id        protocol.DeviceID
+ 	evLogger  events.Logger
+ 	immediate chan string
++	// poked when a folder is queued, so the pump timer only runs while there is work
++	wake chan struct{}
+ 
+ 	// For keeping track of folders to recalculate for
+ 	foldersMut sync.Mutex
+@@ -54,6 +56,7 @@ func NewFolderSummaryService(cfg config.Wrapper, m Model, id protocol.DeviceID,
+ 		id:         id,
+ 		evLogger:   evLogger,
+ 		immediate:  make(chan string),
++		wake:       make(chan struct{}, 1),
+ 		folders:    make(map[string]struct{}),
+ 	}
+ 
+@@ -252,6 +255,7 @@ func (c *folderSummaryService) processUpdate(ev events.Event) {
+ 			}
+ 		}
+ 		c.foldersMut.Unlock()
++		c.poke()
+ 
+ 		return
+ 
+@@ -262,6 +266,7 @@ func (c *folderSummaryService) processUpdate(ev events.Event) {
+ 			c.folders[folder] = struct{}{}
+ 		}
+ 		c.foldersMut.Unlock()
++		c.poke()
+ 		return
+ 
+ 	case events.StateChanged:
+@@ -302,6 +307,15 @@ func (c *folderSummaryService) processUpdate(ev events.Event) {
+ 	c.foldersMut.Lock()
+ 	c.folders[folder] = struct{}{}
+ 	c.foldersMut.Unlock()
++	c.poke()
++}
++
++// poke wakes the summary pump if it is stopped (non-blocking).
++func (c *folderSummaryService) poke() {
++	select {
++	case c.wake <- struct{}{}:
++	default:
++	}
+ }
+ 
+ // calculateSummaries periodically recalculates folder summaries and
+@@ -309,12 +323,15 @@ func (c *folderSummaryService) processUpdate(ev events.Event) {
+ func (c *folderSummaryService) calculateSummaries(ctx context.Context) error {
+ 	const pumpInterval = 2 * time.Second
+ 	pump := time.NewTimer(pumpInterval)
++	armed := true
+ 
+ 	for {
+ 		select {
+ 		case <-pump.C:
++			armed = false
+ 			t0 := time.Now()
+-			for _, folder := range c.foldersToHandle() {
++			folders := c.foldersToHandle()
++			for _, folder := range folders {
+ 				select {
+ 				case <-ctx.Done():
+ 					return ctx.Err()
+@@ -326,8 +343,18 @@ func (c *folderSummaryService) calculateSummaries(ctx context.Context) error {
+ 			// We don't want to spend all our time calculating summaries. Lets
+ 			// set an arbitrary limit at not spending more than about 30% of
+ 			// our time here...
+-			wait := 2*time.Since(t0) + pumpInterval
+-			pump.Reset(wait)
++			// Nothing queued: leave the timer stopped until poke() (no idle ticking).
++			if len(folders) > 0 {
++				wait := 2*time.Since(t0) + pumpInterval
++				pump.Reset(wait)
++				armed = true
++			}
++
++		case <-c.wake:
++			if !armed {
++				pump.Reset(pumpInterval)
++				armed = true
++			}
+ 
+ 		case folder := <-c.immediate:
+ 			c.sendSummary(ctx, folder)
