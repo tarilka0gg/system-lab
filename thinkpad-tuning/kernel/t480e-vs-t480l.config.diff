@@ -1,0 +1,3 @@
+--- t480l
++++ t480e (t480l + EDID firmware loading)
++CONFIG_DRM_LOAD_EDID_FIRMWARE=y
