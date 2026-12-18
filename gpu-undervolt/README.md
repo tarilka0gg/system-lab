@@ -1,3 +1,5 @@
+> This used to be its own repository; it now lives inside [system-lab](..) with its full history.
+
 # gpu-undervolt
 
 Applies a tuned clock offset to an NVIDIA laptop GPU (RTX 4070 Laptop, HP Victus 16)
@@ -58,6 +60,6 @@ that case with a hint pointing at `/tmp/xorg-undervolt-apply.log`.
 ## Related
 
 The rest of this machine's power setup (EC turbo re-arm, fan daemon, AC/battery
-switch, deep idle) lives in [power-scripts](https://github.com/tarilka0gg/power-scripts);
+switch, deep idle) lives in [power-scripts](../power-scripts/);
 the BIOS-unlock and CPU undervolt research that preceded it is in
-[system-lab](https://github.com/tarilka0gg/system-lab).
+[system-lab](../victus-tuning/).

@@ -22,6 +22,8 @@ system-lab/
 ├── data/lab.db             SQLite, derived; local only, built by `make db`
 ├── thinkpad-tuning/       ThinkPad T480 battery work (own README): undervolt, powerd, kernels, wakeups,
 │                          Firefox video patches, qimgv, panel/battery/fan/disk notes, config snapshots
+├── gpu-undervolt/         RTX 4070 core/mem clock offset at boot via a headless Xorg (own README, was its own repo)
+├── power-scripts/         deep idle, sustained-turbo fan daemon, AC/battery switch, EC re-arm (own README, was its own repo)
 ├── victus-tuning/         BIOS unlock, undervolt, RAPL, fans
 │   ├── docs/              journal.md, SYSTEM-REFERENCE.md, ROLLBACK.txt
 │   ├── scripts/           18 test/diagnostic/build/BIOS-analysis scripts

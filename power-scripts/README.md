@@ -1,3 +1,5 @@
+> This used to be its own repository; it now lives inside [system-lab](..) with its full history.
+
 # power-scripts
 
 Power management for a Linux laptop (HP Victus 16, i7-14650HX + RTX 4070, OpenRC,
