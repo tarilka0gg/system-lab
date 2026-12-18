@@ -1,15 +1,12 @@
 #!/bin/sh
-# Battery mode: offline the P-core threads (cpu0-15, 8 P-cores x2 HT),
-# leave the 8 E-cores (cpu16-23) running, powersave everywhere still online,
+# Battery mode: powersave + EPP "power" on every CPU, deep C-states back on,
 # and stop everything that keeps waking the dGPU so it can reach D3cold.
+# (P-cores are no longer taken offline: 16 CPU hotplugs in a row stop the
+# whole machine each time and caused freezes; idle P-cores sit in C-states.)
 
 U=tarilka0gg
 UENV="XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1"
 NOCTALIA_CONF=/home/$U/.config/noctalia/config.toml
-
-for n in $(seq 0 15); do
-    echo 0 > "/sys/devices/system/cpu/cpu$n/online" 2>/dev/null
-done
 
 for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
     [ -f "$g" ] && echo powersave > "$g" 2>/dev/null
@@ -44,14 +41,14 @@ echo low-power > /sys/firmware/acpi/platform_profile 2>/dev/null
 rc-service nvidia-powerd stop >/dev/null 2>&1
 pkill -x sunshine
 if [ -f "$NOCTALIA_CONF" ]; then
-    su $U -c "sed -i 's/^gpu_poll_seconds *= *[0-9.]*/gpu_poll_seconds = 86400.0/' '$NOCTALIA_CONF'"
-    su $U -c "$UENV noctalia msg config-reload" >/dev/null 2>&1
+    runuser -u $U -- sh -c "sed -i 's/^gpu_poll_seconds *= *[0-9.]*/gpu_poll_seconds = 86400.0/' '$NOCTALIA_CONF'"
+    runuser -u $U -- sh -c "$UENV noctalia msg config-reload" >/dev/null 2>&1
 fi
 
 # Drop the panel to 60Hz (from 165Hz).
 NIRI_SOCK=$(find /run/user/1000 -maxdepth 1 -name "niri.wayland-*.sock" 2>/dev/null | head -1)
 if [ -n "$NIRI_SOCK" ]; then
-    su $U -c "NIRI_SOCKET='$NIRI_SOCK' niri msg output eDP-1 mode '2560x1440@60'" >/dev/null 2>&1
+    runuser -u $U -- sh -c "NIRI_SOCKET='$NIRI_SOCK' niri msg output eDP-1 mode '2560x1440@60'" >/dev/null 2>&1
 fi
 
 # throttled applies UNDERVOLT.{AC,BATTERY} only at start/resume, not on a

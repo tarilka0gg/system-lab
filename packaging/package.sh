@@ -11,7 +11,7 @@ VERSION=${VERSION:-0.1.0+git$(git rev-parse --short HEAD 2>/dev/null || echo loc
 D=dist/$NAME-$VERSION
 rm -rf "${D:?}"
 
-install -Dm755 idle-on.sh idle-off.sh idle-measure.sh battery-powersave-on.sh battery-powersave-off.sh sustained-turbo -t "$D/prefix/bin"
+install -Dm755 idle-on.sh idle-off.sh idle-measure.sh battery-powersave-dispatch.sh battery-powersave-on.sh battery-powersave-off.sh sustained-turbo -t "$D/prefix/bin"
 install -Dm755 sustained-turbo.initd "$D/etc/init.d/sustained-turbo"
 install -Dm644 sustained-turbo.conf "$D/etc/conf.d/sustained-turbo"
 install -Dm644 sustained-turbo-idle.conf "$D/etc/conf.d/sustained-turbo-idle.conf"
