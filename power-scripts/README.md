@@ -1,5 +1,3 @@
-> This used to be its own repository; it now lives inside [system-lab](..) with its full history.
-
 # power-scripts
 
 Power management for a Linux laptop (HP Victus 16, i7-14650HX + RTX 4070, OpenRC,
@@ -44,11 +42,15 @@ restart` after editing `sustained-turbo.conf`.
 ## AC/battery switch
 
 `battery-powersave-on.sh` / `-off.sh` swap the machine between two whole-system
-profiles: on battery, offline the P-core hyperthreads, drop EPP to `power`, hand the
+profiles: on battery, drop EPP to `power` (P-cores are no longer taken offline: the
+16 CPU hotplugs in a row froze the machine), hand the
 fan curve to the idle config, stop everything that polls the dGPU so it can reach
 D3cold (`nvidia-powerd`, `sunshine`, Noctalia's GPU stat poller), and drop the panel
 to 60Hz; on AC, reverse all of it and restore 165Hz + turbo. `battery-powersave.udev`
-fires them on every AC plug/unplug (`ACAD` `power_supply` state change);
+starts `battery-powersave-dispatch.sh` detached on every AC plug/unplug (`ACAD`
+`power_supply` change); the dispatcher takes a lock, waits 2 s for the plug to settle
+and runs the on/off script for the AC state as it really is, so a bouncing plug
+cannot run both at once;
 `zy-battery.start` applies the matching mode once at boot, since udev only fires on
 *changes*. This runs after `performance.start` in `/etc/local.d`'s lexical ordering,
 which would otherwise leave the machine in the performance state even on a
